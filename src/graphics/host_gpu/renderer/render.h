@@ -1237,6 +1237,9 @@ private:
 		std::array<PreparedBindings, 3> vertex;
 		std::optional<PreparedBindings> pixel;
 	};
+	// Astro Bot PC (30/11, piste c, fsr3FrameGen.h) : profondeur par cible, camera, et relevé des entrees de
+	// FSR 3 a la passe d'agrandissement temporel du jeu.
+	void Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& state, GraphicsBindings& bindings);
 
 	// Resolves into `binding` (image, description) in place; its view and mip views are left
 	// for RebindImages. Writing in place avoids copying the ~0.5 KB description twice.

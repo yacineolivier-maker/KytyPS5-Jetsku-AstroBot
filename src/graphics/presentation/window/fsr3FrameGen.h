@@ -42,6 +42,26 @@ VkResult QueuePresent(VkQueue queue, const VkPresentInfoKHR* info);
 // (le tampon de commandes de la presentation, avant la presentation).
 void PrepareFrame(VkCommandBuffer command);
 
+// 30/11/2026 (piste c) : entrees reelles du jeu au lieu des images neutres. Idee et reperes repris d'AstroHybrid
+// (imnotsharingmyname/pcportastrobot, GPL-2.0, correctifs 0028/0030/0055, usage prive) : la passe d'agrandissement
+// temporel du jeu (shader de pixels 2936e5eca99d75e7) lit les vecteurs de mouvement (UV, du precedent vers le
+// courant) et son tampon de constantes donne le decalage d'image (UV) et la taille de rendu ; la profondeur est
+// la cible de profondeur utilisee avec la cible des vecteurs ; la camera vient des constantes par vue (576 octets,
+// projection puis matrice de vue a l'octet 128). KYTY_FSR3_FG_INPUTS=0 : retour aux images neutres.
+struct GameImage {
+	VkImage  image  = VK_NULL_HANDLE; // en VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL a l'appel, laissee ainsi
+	VkFormat format = VK_FORMAT_UNDEFINED;
+	uint32_t width  = 0;
+	uint32_t height = 0;
+	uint32_t usage  = 0;
+};
+[[nodiscard]] bool InputsWanted();
+// 32 flottants : projection puis matrice de vue (lignes, vecteurs lignes).
+void NoteCamera(const float* projection_then_view);
+// Copie profondeur (en R32F) et vecteurs dans les images de FSR 3, dans le tampon de commandes du jeu (fil de rendu).
+void CaptureInputs(VkCommandBuffer command, const GameImage& depth, const GameImage& motion, const float jitter_uv[2],
+                   uint32_t width, uint32_t height);
+
 } // namespace Libs::Graphics::Fsr3
 
 #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_FSR3FRAMEGEN_H_

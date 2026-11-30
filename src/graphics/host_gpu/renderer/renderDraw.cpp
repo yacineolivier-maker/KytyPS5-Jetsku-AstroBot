@@ -38,6 +38,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/window/fsr3FrameGen.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
@@ -5232,6 +5233,104 @@ bool RenderExecutor::NativeS1Emit(uint64_t submit_id, CommandBuffer& buffer, con
 	return true;
 }
 
+// Astro Bot PC (30/11, piste c) : voir fsr3FrameGen.h (reperes d'AstroHybrid, GPL-2.0, usage prive).
+void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& state, GraphicsBindings& bindings) {
+	struct DepthPair {
+		ImageId color;
+		ImageId depth;
+	};
+	static std::mutex                 pairs_mutex;
+	static std::array<DepthPair, 16> pairs {};
+	static uint32_t                   pairs_next = 0;
+	// 1. La profondeur utilisee avec chaque cible de couleur (la passe d'agrandissement ne la lie pas).
+	if (state.depth_info.image_id) {
+		std::scoped_lock lock(pairs_mutex);
+		for (uint32_t i = 0; i < state.color_count; i++) {
+			const ImageId color = state.color_info[i].image_id;
+			if (!color) {
+				continue;
+			}
+			bool found = false;
+			for (auto& p: pairs) {
+				if (p.color == color) {
+					p.depth = state.depth_info.image_id;
+					found   = true;
+					break;
+				}
+			}
+			if (!found) {
+				pairs[pairs_next] = {color, state.depth_info.image_id};
+				pairs_next        = (pairs_next + 1) % pairs.size();
+			}
+		}
+	}
+	if (!state.ps_active || !bindings.pixel.has_value()) {
+		return;
+	}
+	auto& pixel = *bindings.pixel;
+	// 2. La camera : constantes par vue de 576 octets, projection perspective 16:9 a l'octet 128, vue ensuite.
+	for (const auto& source: pixel.buffer_sources) {
+		if (source.address == 0 || source.size != 576) {
+			continue;
+		}
+		const auto* m    = reinterpret_cast<const float*>(source.address + 128);
+		const auto  zero = [](float v) { return std::fabs(v) < 1e-6f; };
+		if (m[0] > 0.2f && m[5] > 0.2f && m[5] / m[0] >= 1.6f && m[5] / m[0] <= 1.9f && zero(m[1]) && zero(m[4]) &&
+		    zero(m[15]) && std::fabs(std::fabs(m[11]) - 1.0f) <= 1e-5f) {
+			Fsr3::NoteCamera(m);
+			break;
+		}
+	}
+	// 3. La passe d'agrandissement temporel : vecteurs (texture 0), decalage d'image (constantes 0-1, UV) et taille
+	// de rendu (constantes 6-7).
+	const auto* program = state.ps_input_info.stage.program;
+	if (program == nullptr || program->shader_hash != 0x2936e5eca99d75e7ull || pixel.images.size() < 2 ||
+	    pixel.buffer_sources.empty() || pixel.buffer_sources[0].address == 0 || pixel.buffer_sources[0].size < 32) {
+		return;
+	}
+	const auto* cb = reinterpret_cast<const uint32_t*>(pixel.buffer_sources[0].address);
+	float       jitter_uv[2];
+	std::memcpy(jitter_uv, cb, sizeof(jitter_uv));
+	const uint32_t width  = cb[6];
+	const uint32_t height = cb[7];
+	const ImageId  mv_id  = pixel.images[0].image_id;
+	ImageId        depth_id {};
+	{
+		std::scoped_lock lock(pairs_mutex);
+		for (const auto& p: pairs) {
+			if (p.color == mv_id) {
+				depth_id = p.depth;
+			}
+		}
+	}
+	auto&  cache = m_context.GetTextureCache();
+	Image* mv    = mv_id ? cache.TryGetImage(mv_id) : nullptr;
+	Image* depth = depth_id ? cache.TryGetImage(depth_id) : nullptr;
+	if (mv == nullptr || depth == nullptr || !mv->backing.image || !depth->backing.image) {
+		static bool said = false;
+		if (!said) {
+			said = true;
+			std::printf("FSR 3 : passe d'agrandissement vue, mais vecteurs ou profondeur introuvables (une fois)\n");
+			std::fflush(stdout);
+		}
+		return;
+	}
+	m_context.GetCommandScheduler().EndRendering();
+	const vk::CommandBuffer cmd = buffer.Handle();
+	mv->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
+	depth->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
+	const auto input = [](const Image& image) {
+		Fsr3::GameImage in;
+		in.image  = static_cast<VkImage>(image.backing.image);
+		in.format = static_cast<VkFormat>(image.backing.format);
+		in.width  = image.info.extent.width;
+		in.height = image.info.extent.height;
+		in.usage  = static_cast<uint32_t>(static_cast<VkImageUsageFlags>(image.backing.usage));
+		return in;
+	};
+	Fsr3::CaptureInputs(static_cast<VkCommandBuffer>(cmd), input(*depth), input(*mv), jitter_uv, width, height);
+}
+
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
@@ -5576,6 +5675,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		NativeLeanDrop(!m_run_active ? Loader::GameCapture::kNlLate : Loader::GameCapture::kNlShape);
 	}
 	CommitStats::StepMark(CommitStats::Step::LateCheck);
+
+	// Astro Bot PC (30/11, piste c, fsr3FrameGen.h) : entrees reelles de la generation d'images FSR 3.
+	if (Fsr3::InputsWanted()) [[unlikely]] {
+		Fsr3InputsHook(buffer, state, bindings);
+	}
 
 	// KYTY_LOD_STATS_PLAIN_VARIANT: without a mip-statistics counter on any image the pixel
 	// program's feedback records nothing; its feedback-free variant then gives the same results
