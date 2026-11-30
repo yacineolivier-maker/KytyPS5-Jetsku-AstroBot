@@ -72,7 +72,7 @@ struct State {
 		float    cam[32] {};
 	};
 	Frame    pending;       // dernier relevé, pas encore consomme
-	Frame    last;          // dernier relevé consomme
+	Frame    used;          // dernier relevé consomme
 	uint32_t stale     = 99; // presentations depuis le dernier relevé
 	uint64_t captures  = 0;
 	uint64_t prepared_real = 0;
@@ -536,7 +536,7 @@ void DestroySwapchain(GraphicContext& graphics) {
 		s.staging_mem  = VK_NULL_HANDLE;
 		s.inputs_ready = false;
 		s.pending      = {};
-		s.last         = {};
+		s.used         = {};
 		s.stale        = 99;
 	}
 	s.swapchain = VK_NULL_HANDLE;
@@ -800,14 +800,14 @@ void PrepareFrame(VkCommandBuffer command) {
 	{
 		std::scoped_lock lock(s.mutex);
 		if (s.pending.valid) {
-			s.last          = s.pending;
+			s.used          = s.pending;
 			s.pending.valid = false;
 			s.stale         = 0;
 		} else if (s.stale < 99) {
 			s.stale++;
 		}
-		if (s.inputs_ready && s.last.valid && s.stale <= 2) {
-			const auto& f          = s.last;
+		if (s.inputs_ready && s.used.valid && s.stale <= 2) {
+			const auto& f          = s.used;
 			depth_image            = &s.game_depth;
 			motion_image           = &s.game_motion;
 			prep.renderSize        = {f.width, f.height};
