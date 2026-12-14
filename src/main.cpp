@@ -691,12 +691,23 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 // reserves everything around it.
 // KYTY_CUDA_EARLY_INIT=1 turns it on (default off: it adds a DLL, CUDA threads and startup time to
 // every NVIDIA run, while only RTX 40/50 drivers with Smooth Motion gain anything).
-// KYTY_CUDA_VA_FLOOR_GB: the floor in GiB, default and minimum 1024. The floor must sit above
+// Astro Bot PC (14/12) : KYTY_DLSSG=1 l'active aussi (KYTY_CUDA_EARLY_INIT=0 l'en empeche). Les extensions
+// VK_NV_optical_flow et VK_NVX_binary_import qu'exige Streamline (DLSS-G) font creer au pilote NVIDIA son
+// contexte CUDA dans vkCreateDevice ; sans plage libre pour CUDA, vkCreateDevice rend
+// VK_ERROR_INITIALIZATION_FAILED (-3) et l'emulateur s'arrete sur « Could not create device ». Reproduit et
+// corrige par Outils_Claude\sonde-dlssg (--comme-emulateur --plafond-gio 4096 : -3 ; --cuda-plancher-gio 1008 : 0).
+// KYTY_CUDA_VA_FLOOR_GB: the floor in GiB, default and minimum 1008. The floor must sit above
 // the whole guest range (HOST_USER_MAX + 1 = 1008 GiB): whatever CUDA reserves below it would be a
 // permanent hole in guest VA, and a fixed-address guest mapping there would fail.
+// 14/12 : le plancher etait 1024 Gio ; sur ce PC (RTX 3060) cuInit rend alors CUDA_ERROR_OUT_OF_MEMORY (2) :
+// CUDA veut sa plage sous 1 Tio. Avec 1008 Gio elle tombe a 0xfd00000000 (9 Gio), au-dessus de l'espace invite.
 // Without nvcuda.dll (no NVIDIA driver) nothing happens.
 static void InitCudaEarly() {
-	if (const char* value = std::getenv("KYTY_CUDA_EARLY_INIT"); value == nullptr || std::strcmp(value, "1") != 0) {
+	const char* early = std::getenv("KYTY_CUDA_EARLY_INIT");
+	const char* dlssg = std::getenv("KYTY_DLSSG");
+	const bool  on    = early != nullptr ? std::strcmp(early, "1") == 0
+	                                     : (dlssg != nullptr && std::strcmp(dlssg, "1") == 0);
+	if (!on) {
 		return;
 	}
 	HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -708,8 +719,8 @@ static void InitCudaEarly() {
 	if (init == nullptr) {
 		return;
 	}
-	// 1024 GiB = 0x100_0000_0000, above HOST_USER_MAX (0xfb_ffff_ffff); the cap keeps the shift sane.
-	constexpr uint64_t MinFloorGb = 1024;
+	// 1008 GiB = 0xfc_0000_0000 = HOST_USER_MAX + 1 (0xfb_ffff_ffff); the cap keeps the shift sane.
+	constexpr uint64_t MinFloorGb = 1008;
 	constexpr uint64_t MaxFloorGb = 65536;
 	uint64_t           floor_gb   = MinFloorGb;
 	if (const char* value = std::getenv("KYTY_CUDA_VA_FLOOR_GB"); value != nullptr && std::atoi(value) > 0) {
