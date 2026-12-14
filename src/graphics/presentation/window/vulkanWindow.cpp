@@ -31,6 +31,8 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
+#include "graphics/presentation/window/dlssgFrameGen.h"
+#include "graphics/presentation/window/fsr3FrameGen.h"
 #include "graphics/presentation/window/hostImportProbe.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
@@ -692,15 +694,15 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	       graphics.side_queue_index != 0 ? "queue 1" : "shared with queue 0", queue_family,
 	       family_queue_count);
 
-	const std::array<float, 5> queue_priorities {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {};
+	const std::array<float, 8> queue_priorities {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+	std::array<vk::DeviceQueueCreateInfo, 4> queue_create_infos {};
 	auto&                      queue_create_info = queue_create_infos[0];
 	queue_create_info.queueFamilyIndex = queue_family;
 	queue_create_info.queueCount       = graphics.side_queue_index != 0 ? 2u : 1u;
 	// Astro Bot PC : KYTY_FSR3_FG=1 reserve trois files de plus pour la chaine de presentation FSR 3.
 	{
-		const auto* fg = std::getenv("KYTY_FSR3_FG");
-		if (fg != nullptr && std::strcmp(fg, "1") == 0 && family_queue_count >= queue_create_info.queueCount + 3u) {
+		// 14/12 : Fsr3::Requested() est faux quand KYTY_DLSSG=1 (DLSS-G prime).
+		if (Fsr3::Requested() && family_queue_count >= queue_create_info.queueCount + 3u) {
 			graphics.fsr_queue_base = queue_create_info.queueCount;
 			queue_create_info.queueCount += 3u;
 		}
@@ -734,6 +736,29 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		transfer.queueFamilyIndex = graphics.transfer_queue_family;
 		transfer.queueCount       = 1;
 		transfer.pQueuePriorities = queue_priorities.data();
+	}
+	// Astro Bot PC (KYTY_DLSSG, dlssgFrameGen.h) : files de Streamline (graphique a la suite de celles de
+	// l'emulateur, calcul dans une famille a part, flot optique natif). Rien sans KYTY_DLSSG=1.
+	Dlssg::QueuePlan dlssg_plan {};
+	const bool       dlssg_queues =
+	    Dlssg::Loaded() && Dlssg::PlanQueues(physical_device, queue_family, queue_create_info.queueCount,
+	                                         graphics.transfer_queue_family, dlssg_plan);
+	if (dlssg_queues) {
+		queue_create_info.queueCount += dlssg_plan.graphics_count;
+		if (dlssg_plan.compute_shared) {
+			queue_create_info.queueCount += dlssg_plan.compute_count;
+		} else if (dlssg_plan.compute_count != 0) {
+			auto& compute            = queue_create_infos[queue_create_count++];
+			compute.queueFamilyIndex = dlssg_plan.compute_family;
+			compute.queueCount       = dlssg_plan.compute_count;
+			compute.pQueuePriorities = queue_priorities.data();
+		}
+		if (dlssg_plan.optical_flow) {
+			auto& flow            = queue_create_infos[queue_create_count++];
+			flow.queueFamilyIndex = dlssg_plan.optical_flow_family;
+			flow.queueCount       = 1;
+			flow.pQueuePriorities = queue_priorities.data();
+		}
 	}
 	std::printf("Kyty upload DMA queue: %s (KYTY_UPLOAD_DMA)\n",
 	            graphics.transfer_queue_family != static_cast<uint32_t>(-1)
@@ -1458,6 +1483,17 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		conditional_rendering.pNext = const_cast<void*>(create_info.pNext);
 		create_info.pNext = &conditional_rendering;
 	}
+	// Astro Bot PC (KYTY_DLSSG) : fonctions 1.2 / 1.3 et flot optique exiges par Streamline.
+	vk::PhysicalDeviceOpticalFlowFeaturesNV optical_flow {};
+	if (dlssg_queues) {
+		Dlssg::MergeFeatures(reinterpret_cast<VkPhysicalDeviceVulkan12Features&>(features12),
+		                     reinterpret_cast<VkPhysicalDeviceVulkan13Features&>(features13));
+		if (dlssg_plan.optical_flow) {
+			optical_flow.opticalFlow = VK_TRUE;
+			optical_flow.pNext       = const_cast<void*>(create_info.pNext);
+			create_info.pNext        = &optical_flow;
+		}
+	}
 	create_info.pQueueCreateInfos       = queue_create_infos.data();
 	create_info.queueCreateInfoCount    = queue_create_count;
 	create_info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
@@ -1862,6 +1898,8 @@ void WindowContext::CreateVulkan() {
 	VulkanExtensions r;
 	VulkanGetExtensions(r);
 	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
+	// Astro Bot PC (KYTY_DLSSG) : extensions d'instance de Streamline (rien sans KYTY_DLSSG=1).
+	Dlssg::AppendInstanceExtensions(r.required_extensions, r.available_extensions);
 	VulkanCheckInstanceVersion();
 
 	vk::ApplicationInfo app_info {};
@@ -2152,6 +2190,8 @@ void WindowContext::CreateVulkan() {
 		Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 		// Astro Bot PC (KYTY_HOST_IMPORT_PROBE, diagnostic): VK_EXT_external_memory_host only then.
 		HostImportProbe::AppendDeviceExtension(device_extensions, available_extensions);
+		// Astro Bot PC (KYTY_DLSSG) : extensions de peripherique de Streamline (rien sans KYTY_DLSSG=1).
+		Dlssg::AppendDeviceExtensions(device_extensions, available_extensions);
 	}
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
@@ -2183,6 +2223,28 @@ void WindowContext::CreateVulkan() {
 			graphic_ctx.device.getQueue(graphic_ctx.queue_family, graphic_ctx.fsr_queue_base + i,
 			                            &graphic_ctx.fsr_queues[i]);
 			EXIT_IF(graphic_ctx.fsr_queues[i] == nullptr);
+		}
+	}
+	// Astro Bot PC (KYTY_DLSSG) : Streamline recoit instance, peripherique et files ; la surface est alors
+	// recreee par son mandataire (correspondance surface -> fenetre), avant toute chaine de presentation.
+	if (Dlssg::Loaded()) {
+		Dlssg::SetVulkanInfo(graphic_ctx);
+		if (Dlssg::Active()) {
+			auto* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+			                                    nullptr);
+			auto* hinstance = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+			                                         SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, nullptr);
+			if (hwnd != nullptr) {
+				graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);
+				surface = nullptr;
+				VkSurfaceKHR native = VK_NULL_HANDLE;
+				if (Dlssg::CreateSurface(static_cast<VkInstance>(graphic_ctx.instance), hinstance, hwnd, &native)) {
+					surface = native;
+				} else {
+					RecreateSurface();
+				}
+				RefreshSurfaceCapabilities();
+			}
 		}
 	}
 	if (graphic_ctx.gpu_breadcrumbs_requested) {
@@ -2222,8 +2284,21 @@ void WindowContext::RefreshSurfaceCapabilities() {
 void WindowContext::RecreateSurface() {
 	EXIT_IF(window == nullptr || graphic_ctx.instance == nullptr);
 	if (surface != nullptr) {
-		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);
+		// Astro Bot PC (KYTY_DLSSG) : surface creee par le mandataire de Streamline, detruite par lui.
+		if (!Dlssg::DestroySurface(static_cast<VkInstance>(graphic_ctx.instance), surface)) {
+			graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);
+		}
 		surface = nullptr;
+	}
+	if (Dlssg::Active()) {
+		auto* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+		auto* hinstance =
+		    SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, nullptr);
+		VkSurfaceKHR native = VK_NULL_HANDLE;
+		if (Dlssg::CreateSurface(static_cast<VkInstance>(graphic_ctx.instance), hinstance, hwnd, &native)) {
+			surface = native;
+			return;
+		}
 	}
 	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
 	if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),

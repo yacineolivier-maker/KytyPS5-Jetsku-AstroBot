@@ -19,6 +19,7 @@
 #include "graphics/presentation/quitMenu.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/window/dlssgFrameGen.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
@@ -860,6 +861,11 @@ static void WindowCreate(WindowContext& context) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
 	}
 #endif
+	// Astro Bot PC (KYTY_DLSSG=1, dlssgFrameGen.h) : debloqueur, Streamline et slInit avant toute creation Vulkan
+	// (SDL charge le chargeur Vulkan avec la fenetre). Sans la variable : rien.
+	if (Dlssg::Requested()) {
+		Dlssg::Initialize();
+	}
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
 	}

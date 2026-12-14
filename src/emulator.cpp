@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineList.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
+#include "graphics/presentation/window/dlssgFrameGen.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -192,6 +193,16 @@ void Run(const RunOptions& options) {
 	// Guest threads are still running, so skip KytyClose() and only flush emergency state.
 	ok = at_quick_exit(Common::Subsystems::EmergencyShutdownActive);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
+
+	// Astro Bot PC (KYTY_DLSSG=1, dlssgFrameGen.h) : enregistre en dernier, donc appele en premier. Quand
+	// Streamline est charge, il fait l'arret d'urgence (sauvegardes, journaux) puis TerminateProcess : la decharge
+	// des DLL de Streamline plante et laisse un processus fantome qui garde la VRAM. Sans la variable : rien.
+	if (Libs::Graphics::Dlssg::Requested()) {
+		ok = atexit(Libs::Graphics::Dlssg::TerminateAfterShutdown);
+		EXIT_NOT_IMPLEMENTED(ok != 0);
+		ok = at_quick_exit(Libs::Graphics::Dlssg::TerminateAfterShutdown);
+		EXIT_NOT_IMPLEMENTED(ok != 0);
+	}
 
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0");
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");

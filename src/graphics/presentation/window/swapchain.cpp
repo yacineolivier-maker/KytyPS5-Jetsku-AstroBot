@@ -9,6 +9,7 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_downscale_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
+#include "graphics/presentation/window/dlssgFrameGen.h"
 #include "graphics/presentation/window/fsr3FrameGen.h"
 #include "graphics/presentation/window/presentAntiAliasing.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -545,6 +546,22 @@ void Swapchain::Create() {
 		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
+	// Astro Bot PC (KYTY_DLSSG) : Streamline exige une presentation sans synchronisation verticale.
+	if (Dlssg::Active()) {
+		const auto has = [&](vk::PresentModeKHR mode) {
+			return std::find(surface.present_modes.begin(), surface.present_modes.end(), mode) !=
+			       surface.present_modes.end();
+		};
+		const auto previous = create_info.presentMode;
+		if (has(vk::PresentModeKHR::eImmediate)) {
+			create_info.presentMode = vk::PresentModeKHR::eImmediate;
+		} else if (has(vk::PresentModeKHR::eMailbox)) {
+			create_info.presentMode = vk::PresentModeKHR::eMailbox;
+		}
+		std::printf("DLSS-G : presentation sans synchronisation verticale forcee (%s -> %s)\n",
+		            vk::to_string(previous).c_str(), vk::to_string(create_info.presentMode).c_str());
+		std::fflush(stdout);
+	}
 	create_info.clipped = VK_TRUE;
 	// Astro Bot PC (KYTY_FSR3_FG) : chaine de presentation FSR 3 a generation d'images, sinon la normale.
 	bool fsr3 = false;
@@ -555,7 +572,15 @@ void Swapchain::Create() {
 			m_handle = vk::SwapchainKHR(fsr3_handle);
 		}
 	}
-	if (!fsr3) {
+	if (!fsr3 && Dlssg::Active()) {
+		// Astro Bot PC (KYTY_DLSSG) : mandataire de Streamline.
+		VkSwapchainKHR handle = VK_NULL_HANDLE;
+		RequireVulkanSuccess(static_cast<vk::Result>(Dlssg::CreateSwapchain(
+		                         static_cast<VkDevice>(graphics.device),
+		                         reinterpret_cast<const VkSwapchainCreateInfoKHR*>(&create_info), &handle)),
+		                     "vkCreateSwapchainKHR (Streamline)");
+		m_handle = vk::SwapchainKHR(handle);
+	} else if (!fsr3) {
 		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 		                     "vkCreateSwapchainKHR");
 	}
@@ -566,6 +591,11 @@ void Swapchain::Create() {
 	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
 		    if (Fsr3::Active()) {
 			    return static_cast<vk::Result>(Fsr3::GetSwapchainImages(
+			        static_cast<VkDevice>(graphics.device), static_cast<VkSwapchainKHR>(m_handle), count,
+			        reinterpret_cast<VkImage*>(images)));
+		    }
+		    if (Dlssg::Active()) {
+			    return static_cast<vk::Result>(Dlssg::GetSwapchainImages(
 			        static_cast<VkDevice>(graphics.device), static_cast<VkSwapchainKHR>(m_handle), count,
 			        reinterpret_cast<VkImage*>(images)));
 		    }
@@ -609,6 +639,8 @@ void Swapchain::Create() {
 	}
 	m_image_index = static_cast<uint32_t>(-1);
 	m_frame_index = 0;
+	// Astro Bot PC (KYTY_DLSSG) : le releve des entrees du jeu commence (taille d'affichage connue).
+	Dlssg::OnSwapchainCreated(graphics, static_cast<VkExtent2D>(m_extent), static_cast<uint32_t>(m_images.size()));
 }
 
 Swapchain::~Swapchain() {
@@ -663,6 +695,9 @@ void Swapchain::Destroy() {
 	if (m_handle != nullptr) {
 		if (Fsr3::Active()) {
 			Fsr3::DestroySwapchain(graphics); // le contexte FSR 3 detruit sa chaine
+		} else if (Dlssg::Active()) {
+			Dlssg::OnSwapchainDestroyed(graphics);
+			Dlssg::DestroySwapchain(static_cast<VkDevice>(graphics.device), static_cast<VkSwapchainKHR>(m_handle));
 		} else {
 			graphics.device.destroySwapchainKHR(m_handle, nullptr);
 		}
@@ -754,6 +789,11 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	const auto result =
 	    Fsr3::Active()
 	        ? static_cast<vk::Result>(Fsr3::AcquireNextImage(
+	              static_cast<VkDevice>(m_window.graphic_ctx.device), static_cast<VkSwapchainKHR>(m_handle),
+	              std::numeric_limits<uint64_t>::max(), static_cast<VkSemaphore>(m_image_acquired[m_frame_index]),
+	              VK_NULL_HANDLE, &m_image_index))
+	    : Dlssg::Active()
+	        ? static_cast<vk::Result>(Dlssg::AcquireNextImage(
 	              static_cast<VkDevice>(m_window.graphic_ctx.device), static_cast<VkSwapchainKHR>(m_handle),
 	              std::numeric_limits<uint64_t>::max(), static_cast<VkSemaphore>(m_image_acquired[m_frame_index]),
 	              VK_NULL_HANDLE, &m_image_index))
@@ -1249,6 +1289,10 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	if (Fsr3::Active()) {
 		Fsr3::PrepareFrame(static_cast<VkCommandBuffer>(vk_command));
 	}
+	// Astro Bot PC (KYTY_DLSSG) : jeton, marqueurs, constantes, etiquettes (copies dans ce tampon) et options.
+	if (Dlssg::Active()) {
+		Dlssg::PrepareFrame(static_cast<VkCommandBuffer>(vk_command));
+	}
 }
 
 uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
@@ -1290,6 +1334,24 @@ Swapchain::Status Swapchain::Present() {
 		}
 		result = static_cast<vk::Result>(Fsr3::QueuePresent(static_cast<VkQueue>(m_window.graphic_ctx.queue),
 		                                                    reinterpret_cast<const VkPresentInfoKHR*>(&present)));
+	} else if (Dlssg::Active()) {
+		// Astro Bot PC (KYTY_DLSSG) : present Streamline. Il tient queue_mutex comme la presentation normale
+		// (exclusion des soumissions sur la file), sauf KYTY_DLSSG_PRESENT_LOCK=0.
+		const auto present_dlssg = [&] {
+			return static_cast<vk::Result>(Dlssg::QueuePresent(static_cast<VkQueue>(m_window.graphic_ctx.queue),
+			                                                   reinterpret_cast<const VkPresentInfoKHR*>(&present)));
+		};
+		if (Dlssg::PresentHoldsQueueLock()) {
+			Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
+			m_window.graphic_ctx.submission_queue.DrainReadyForPresentLocked();
+			result = present_dlssg();
+		} else {
+			{
+				Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
+				m_window.graphic_ctx.submission_queue.DrainReadyForPresentLocked();
+			}
+			result = present_dlssg();
+		}
 	} else {
 		// The blit this present waits for goes ahead of game batches still waiting for their
 		// texture copies: the present never waits for them, nor for a signal not yet submitted.

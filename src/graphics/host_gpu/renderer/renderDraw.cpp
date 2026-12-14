@@ -38,7 +38,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
-#include "graphics/presentation/window/fsr3FrameGen.h"
+#include "graphics/presentation/window/frameGenInputs.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
@@ -5234,7 +5234,12 @@ bool RenderExecutor::NativeS1Emit(uint64_t submit_id, CommandBuffer& buffer, con
 }
 
 // Astro Bot PC (30/11, piste c) : voir fsr3FrameGen.h (reperes d'AstroHybrid, GPL-2.0, usage prive).
+// 14/12 : releve commun FSR 3 / DLSS-G (frameGenInputs.h), celui de FrameGenInputs::Current().
 void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& state, GraphicsBindings& bindings) {
+	auto* capture = FrameGenInputs::Current();
+	if (capture == nullptr) {
+		return;
+	}
 	struct DepthPair {
 		ImageId color;
 		ImageId depth;
@@ -5277,7 +5282,7 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 		const auto  zero = [](float v) { return std::fabs(v) < 1e-6f; };
 		if (m[0] > 0.2f && m[5] > 0.2f && m[5] / m[0] >= 1.6f && m[5] / m[0] <= 1.9f && zero(m[1]) && zero(m[4]) &&
 		    zero(m[15]) && std::fabs(std::fabs(m[11]) - 1.0f) <= 1e-5f) {
-			Fsr3::NoteCamera(m);
+			capture->NoteCamera(m);
 			break;
 		}
 	}
@@ -5310,7 +5315,8 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 		static bool said = false;
 		if (!said) {
 			said = true;
-			std::printf("FSR 3 : passe d'agrandissement vue, mais vecteurs ou profondeur introuvables (une fois)\n");
+			std::printf("Generation d'images : passe d'agrandissement vue, mais vecteurs ou profondeur introuvables "
+			            "(une fois)\n");
 			std::fflush(stdout);
 		}
 		return;
@@ -5320,7 +5326,7 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 	mv->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
 	depth->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
 	const auto input = [](const Image& image) {
-		Fsr3::GameImage in;
+		FrameGenInputs::GameImage in;
 		in.image  = static_cast<VkImage>(image.backing.image);
 		in.format = static_cast<VkFormat>(image.backing.format);
 		in.width  = image.info.extent.width;
@@ -5328,7 +5334,7 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 		in.usage  = static_cast<uint32_t>(static_cast<VkImageUsageFlags>(image.backing.usage));
 		return in;
 	};
-	Fsr3::CaptureInputs(static_cast<VkCommandBuffer>(cmd), input(*depth), input(*mv), jitter_uv, width, height);
+	capture->Record(static_cast<VkCommandBuffer>(cmd), input(*depth), input(*mv), jitter_uv, width, height);
 }
 
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
@@ -5676,8 +5682,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	CommitStats::StepMark(CommitStats::Step::LateCheck);
 
-	// Astro Bot PC (30/11, piste c, fsr3FrameGen.h) : entrees reelles de la generation d'images FSR 3.
-	if (Fsr3::InputsWanted()) [[unlikely]] {
+	// Astro Bot PC (30/11, piste c, fsr3FrameGen.h) : entrees reelles de la generation d'images FSR 3 ou DLSS-G
+	// (14/12, frameGenInputs.h).
+	if (FrameGenInputs::Current() != nullptr && FrameGenInputs::Current()->Accepting()) [[unlikely]] {
 		Fsr3InputsHook(buffer, state, bindings);
 	}
 

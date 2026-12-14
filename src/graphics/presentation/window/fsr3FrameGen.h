@@ -48,19 +48,9 @@ void PrepareFrame(VkCommandBuffer command);
 // courant) et son tampon de constantes donne le decalage d'image (UV) et la taille de rendu ; la profondeur est
 // la cible de profondeur utilisee avec la cible des vecteurs ; la camera vient des constantes par vue (576 octets,
 // projection puis matrice de vue a l'octet 128). KYTY_FSR3_FG_INPUTS=0 : retour aux images neutres.
-struct GameImage {
-	VkImage  image  = VK_NULL_HANDLE; // en VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL a l'appel, laissee ainsi
-	VkFormat format = VK_FORMAT_UNDEFINED;
-	uint32_t width  = 0;
-	uint32_t height = 0;
-	uint32_t usage  = 0;
-};
+// 14/12/2026 : le releve des entrees est commun avec DLSS-G (frameGenInputs.h) ; le crochet du rendu l'appelle
+// par FrameGenInputs::Current(). Vrai sauf KYTY_FSR3_FG_INPUTS=0.
 [[nodiscard]] bool InputsWanted();
-// 32 flottants : projection puis matrice de vue (lignes, vecteurs lignes).
-void NoteCamera(const float* projection_then_view);
-// Copie profondeur (en R32F) et vecteurs dans les images de FSR 3, dans le tampon de commandes du jeu (fil de rendu).
-void CaptureInputs(VkCommandBuffer command, const GameImage& depth, const GameImage& motion, const float jitter_uv[2],
-                   uint32_t width, uint32_t height);
 
 } // namespace Libs::Graphics::Fsr3
 
