@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -87,6 +88,7 @@ struct State {
 	PFN_vkGetSwapchainImagesKHR swapchain_images  = nullptr;
 	PFN_vkAcquireNextImageKHR   acquire           = nullptr;
 	PFN_vkQueuePresentKHR       present           = nullptr;
+	PFN_vkDeviceWaitIdle        device_wait_idle  = nullptr; // crochet obligatoire de Streamline (vide ses files)
 	PFN_vkCreateWin32SurfaceKHR create_surface    = nullptr;
 	PFN_vkDestroySurfaceKHR     destroy_surface   = nullptr;
 
@@ -103,6 +105,9 @@ struct State {
 	bool                    prev_camera_valid = false;
 	float                   prev_cam[32] {};
 	bool                    was_on        = false;
+	uint32_t                missing       = 0;     // images du jeu de suite sans releve frais
+	FrameGenInputs::Frame   last_frame {};         // dernier releve frais (repris pendant la tolerance)
+	bool                    last_frame_valid = false;
 
 	// Compteurs du journal.
 	uint64_t game_frames     = 0;
@@ -113,6 +118,21 @@ struct State {
 	uint64_t tag_failures    = 0;
 	uint32_t last_status     = 0;
 	uint64_t last_vram       = 0;
+	// Battement de 10 s (remis a zero a chaque battement, sauf les totaux ci-dessus).
+	uint64_t hb_presents       = 0; // presentations passees par le mandataire vkQueuePresentKHR de Streamline
+	uint64_t hb_present_errors = 0; // resultats VkResult non VK_SUCCESS du mandataire
+	uint64_t hb_options        = 0; // appels slDLSSGSetOptions
+	uint64_t hb_options_on     = 0; //   dont mode eOn
+	uint64_t hb_tags_ok        = 0; // slSetTagForFrame acceptes
+	uint64_t hb_tags_bad       = 0; // slSetTagForFrame refuses
+	uint64_t hb_no_inputs      = 0; // images sans releve (ni frais ni repris)
+	uint64_t hb_reused         = 0; // images ou le dernier releve est repris (tolerance)
+	uint64_t hb_sl_errors      = 0; // autres sl::Result non eOk (jeton, constantes, etat, options)
+	uint64_t hb_frames_sum     = 0; // somme de numFramesActuallyPresented
+	uint32_t hb_frames_max     = 0;
+	uint32_t last_frames_presented = 0;
+	std::string last_error;         // derniere fonction Streamline en echec et son resultat
+	sl::DLSSGMode last_mode_sent = sl::DLSSGMode::eOff;
 	std::chrono::steady_clock::time_point last_log = std::chrono::steady_clock::now();
 };
 
@@ -139,6 +159,36 @@ float EnvSign(const char* name, float def) {
 	return std::strtof(v, nullptr) < 0.0f ? -1.0f : 1.0f;
 }
 
+std::wstring ExeDir();
+
+// Journal fichier <dossier de l'executable>\_DLSSG\dlssg.log (ajout, en-tete de session) : la console n'est pas
+// conservee par le lanceur.
+void WriteFile(const char* line) {
+	static std::mutex mutex;
+	static FILE*      file   = nullptr;
+	static bool       opened = false;
+	std::scoped_lock  lock(mutex);
+	if (!opened) {
+		opened                 = true;
+		const std::wstring dir = ExeDir() + L"_DLSSG";
+		CreateDirectoryW(dir.c_str(), nullptr);
+		file = _wfopen((dir + L"\\dlssg.log").c_str(), L"ab");
+		if (file != nullptr) {
+			SYSTEMTIME t {};
+			GetLocalTime(&t);
+			std::fprintf(file, "\r\n===== session du %02u/%02u/%04u %02u:%02u:%02u (pid %lu) =====\r\n", t.wDay, t.wMonth,
+			             t.wYear, t.wHour, t.wMinute, t.wSecond, GetCurrentProcessId());
+		}
+	}
+	if (file == nullptr) {
+		return;
+	}
+	SYSTEMTIME t {};
+	GetLocalTime(&t);
+	std::fprintf(file, "[%02u:%02u:%02u.%03u] %s\r\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, line);
+	std::fflush(file);
+}
+
 void Say(const char* fmt, ...) {
 	char    buffer[1024];
 	va_list args;
@@ -147,6 +197,18 @@ void Say(const char* fmt, ...) {
 	va_end(args);
 	std::printf("DLSS-G : %s\n", buffer);
 	std::fflush(stdout);
+	WriteFile((std::string("DLSS-G : ") + buffer).c_str());
+}
+
+// Resultat Streamline non eOk : compte et garde le dernier (battement), journal des 32 premiers.
+void NoteSlError(const char* what, sl::Result r) {
+	auto& s = S();
+	s.hb_sl_errors++;
+	s.last_error = std::string(what) + " -> " + sl::getResultAsStr(r);
+	static std::atomic<int> logged {0};
+	if (logged.fetch_add(1) < 32) {
+		Say("%s -> %s", what, sl::getResultAsStr(r));
+	}
 }
 
 std::wstring Widen(const char* s) {
@@ -190,6 +252,7 @@ void SlLog(sl::LogType type, const char* message) {
 	}
 	std::printf("DLSS-G [SL %s] %s\n", type == sl::LogType::eError ? "erreur" : "avert.", text.c_str());
 	std::fflush(stdout);
+	WriteFile((std::string("DLSS-G [SL ") + (type == sl::LogType::eError ? "erreur" : "avert.") + "] " + text).c_str());
 }
 
 template <typename T>
@@ -432,6 +495,14 @@ void SendOptions(sl::DLSSGMode mode) {
 	o.mvecDepthWidth      = s.extent.width;
 	o.mvecDepthHeight     = s.extent.height;
 	const sl::Result r    = s.sl_dlssg_options(sl::ViewportHandle(0), o);
+	s.hb_options++;
+	if (mode == sl::DLSSGMode::eOn) {
+		s.hb_options_on++;
+	}
+	s.last_mode_sent = mode;
+	if (r != sl::Result::eOk) {
+		NoteSlError("slDLSSGSetOptions", r);
+	}
 	static int logged     = 0;
 	if (logged++ < 32) {
 		Say("slDLSSGSetOptions(%s, %u image(s) generee(s)) -> %s", mode == sl::DLSSGMode::eOn ? "on" : "off",
@@ -448,13 +519,28 @@ void PeriodicLog() {
 		return;
 	}
 	s.last_log = now;
-	Say("images generees %llu, presentees %llu, etat %s (0x%x) | images du jeu %llu (generation %llu, coupee %llu), "
-	    "releves %llu, etiquettes refusees %llu, VRAM DLSS-G ~%llu Mo",
+	Say("battement 10 s : presentations par le mandataire SL %llu (erreurs %llu) ; slDLSSGSetOptions %llu appel(s) (dont "
+	    "on %llu, dernier mode %s) ; slDLSSGGetState : etat %s (0x%x), images presentees par image du jeu derniere %u, "
+	    "max %u, moyenne %.2f ; etiquettes acceptees %llu, refusees %llu ; images sans releve %llu, releve repris %llu ; "
+	    "autres erreurs SL %llu (derniere : %s)",
+	    static_cast<unsigned long long>(s.hb_presents), static_cast<unsigned long long>(s.hb_present_errors),
+	    static_cast<unsigned long long>(s.hb_options), static_cast<unsigned long long>(s.hb_options_on),
+	    s.last_mode_sent == sl::DLSSGMode::eOn ? "on" : "off", StatusText(s.last_status).c_str(), s.last_status,
+	    s.last_frames_presented, s.hb_frames_max,
+	    s.hb_presents != 0 ? static_cast<double>(s.hb_frames_sum) / static_cast<double>(s.hb_presents) : 0.0,
+	    static_cast<unsigned long long>(s.hb_tags_ok), static_cast<unsigned long long>(s.hb_tags_bad),
+	    static_cast<unsigned long long>(s.hb_no_inputs), static_cast<unsigned long long>(s.hb_reused),
+	    static_cast<unsigned long long>(s.hb_sl_errors), s.last_error.empty() ? "aucune" : s.last_error.c_str());
+	Say("totaux : images generees %llu, presentees %llu | images du jeu %llu (generation %llu, coupee %llu), releves %llu, "
+	    "etiquettes refusees %llu, VRAM DLSS-G ~%llu Mo",
 	    static_cast<unsigned long long>(s.generated), static_cast<unsigned long long>(s.presented),
-	    StatusText(s.last_status).c_str(), s.last_status, static_cast<unsigned long long>(s.game_frames),
-	    static_cast<unsigned long long>(s.frames_on), static_cast<unsigned long long>(s.frames_off),
-	    static_cast<unsigned long long>(s.capture.Captures()), static_cast<unsigned long long>(s.tag_failures),
-	    static_cast<unsigned long long>(s.last_vram >> 20u));
+	    static_cast<unsigned long long>(s.game_frames), static_cast<unsigned long long>(s.frames_on),
+	    static_cast<unsigned long long>(s.frames_off), static_cast<unsigned long long>(s.capture.Captures()),
+	    static_cast<unsigned long long>(s.tag_failures), static_cast<unsigned long long>(s.last_vram >> 20u));
+	s.hb_presents = s.hb_present_errors = s.hb_options = s.hb_options_on = 0;
+	s.hb_tags_ok = s.hb_tags_bad = s.hb_no_inputs = s.hb_reused = s.hb_sl_errors = s.hb_frames_sum = 0;
+	s.hb_frames_max = 0;
+	s.last_error.clear();
 }
 
 } // namespace
@@ -547,7 +633,10 @@ bool Initialize() {
 	pref.numPathsToPlugins  = 2;
 	pref.pathToLogsAndData  = s.log_dir.c_str();
 	pref.logMessageCallback = SlLog;
-	pref.flags              = sl::PreferenceFlags::eUseManualHooking | sl::PreferenceFlags::eDisableCLStateTracking;
+	// eUseFrameBasedResourceTagging : obligatoire avec slSetTagForFrame (sinon chaque appel rend
+	// eErrorInvalidIntegration, sl.cpp:387 ; essai du 14/12 : toutes les etiquettes refusees, DLSS-G jamais cree).
+	pref.flags = sl::PreferenceFlags::eUseManualHooking | sl::PreferenceFlags::eDisableCLStateTracking |
+	             sl::PreferenceFlags::eUseFrameBasedResourceTagging;
 	pref.featuresToLoad     = features;
 	pref.numFeaturesToLoad  = 3;
 	pref.applicationId      = 0;
@@ -556,8 +645,9 @@ bool Initialize() {
 	pref.projectId          = kProjectId;
 	pref.renderAPI          = sl::RenderAPI::eVulkan;
 	const sl::Result r      = s.sl_init(pref, sl::kSDKVersion);
-	Say("slInit(Vulkan, accroche manuelle, DLSS-G + Reflex + PCL, OTA coupe) -> %s ; journal %s\\sl.log",
-	    sl::getResultAsStr(r), Narrow(s.log_dir).c_str());
+	Say("slInit(Vulkan, accroche manuelle, etiquetage par trame, DLSS-G + Reflex + PCL, OTA coupe, drapeaux 0x%llx) -> %s ; "
+	    "journal %s\\sl.log",
+	    static_cast<unsigned long long>(pref.flags), sl::getResultAsStr(r), Narrow(s.log_dir).c_str());
 	if (r != sl::Result::eOk) {
 		return false;
 	}
@@ -771,6 +861,7 @@ void SetVulkanInfo(GraphicContext& graphics) {
 	s.swapchain_images  = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(s.gdpa(device, "vkGetSwapchainImagesKHR"));
 	s.acquire           = reinterpret_cast<PFN_vkAcquireNextImageKHR>(s.gdpa(device, "vkAcquireNextImageKHR"));
 	s.present           = reinterpret_cast<PFN_vkQueuePresentKHR>(s.gdpa(device, "vkQueuePresentKHR"));
+	s.device_wait_idle  = reinterpret_cast<PFN_vkDeviceWaitIdle>(s.gdpa(device, "vkDeviceWaitIdle"));
 	s.create_surface    = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(s.gipa(instance, "vkCreateWin32SurfaceKHR"));
 	s.destroy_surface   = reinterpret_cast<PFN_vkDestroySurfaceKHR>(s.gipa(instance, "vkDestroySurfaceKHR"));
 	if (!ok || s.create_swapchain == nullptr || s.destroy_swapchain == nullptr || s.swapchain_images == nullptr ||
@@ -863,8 +954,18 @@ VkResult QueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
 	Marker(sl::PCLMarker::ePresentStart);
 	const VkResult result = s.present(queue, info);
 	Marker(sl::PCLMarker::ePresentEnd);
-	sl::DLSSGState state {};
-	if (s.sl_dlssg_state(sl::ViewportHandle(0), state, nullptr) == sl::Result::eOk) {
+	s.hb_presents++;
+	if (result != VK_SUCCESS) {
+		s.hb_present_errors++;
+	}
+	sl::DLSSGState   state {};
+	const sl::Result rs = s.sl_dlssg_state(sl::ViewportHandle(0), state, nullptr);
+	if (rs != sl::Result::eOk) {
+		NoteSlError("slDLSSGGetState", rs);
+	} else {
+		s.last_frames_presented = state.numFramesActuallyPresented;
+		s.hb_frames_sum += state.numFramesActuallyPresented;
+		s.hb_frames_max = std::max(s.hb_frames_max, state.numFramesActuallyPresented);
 		s.presented += state.numFramesActuallyPresented;
 		if (state.numFramesActuallyPresented > 1) {
 			s.generated += state.numFramesActuallyPresented - 1;
@@ -893,8 +994,18 @@ void OnSwapchainDestroyed(GraphicContext& graphics) {
 	if (!s.active) {
 		return;
 	}
+	// vkDeviceWaitIdle fait partie des crochets obligatoires (sl_hooks.h) : DLSS-G y vide ses files de presentation
+	// avant que la chaine et les copies ne disparaissent.
+	if (s.device_wait_idle != nullptr) {
+		const VkResult r = s.device_wait_idle(static_cast<VkDevice>(graphics.device));
+		if (r != VK_SUCCESS) {
+			Say("vkDeviceWaitIdle (mandataire) -> %d", static_cast<int>(r));
+		}
+	}
 	s.capture.Stop(static_cast<VkDevice>(graphics.device));
 	s.prev_camera_valid = false;
+	s.last_frame_valid  = false;
+	s.missing           = 0;
 }
 
 void PrepareFrame(VkCommandBuffer command) {
@@ -903,7 +1014,8 @@ void PrepareFrame(VkCommandBuffer command) {
 		return;
 	}
 	s.frame_index++;
-	if (s.sl_new_token(s.token, &s.frame_index) != sl::Result::eOk || s.token == nullptr) {
+	if (const sl::Result rt = s.sl_new_token(s.token, &s.frame_index); rt != sl::Result::eOk || s.token == nullptr) {
+		NoteSlError("slGetNewFrameToken", rt);
 		s.token = nullptr;
 		return;
 	}
@@ -921,23 +1033,47 @@ void PrepareFrame(VkCommandBuffer command) {
 		const char* v = Env("KYTY_DLSSG_WARMUP");
 		return v != nullptr ? std::strtoull(v, nullptr, 10) : uint64_t {0};
 	}();
+	// Tolerance : jusqu'a `grace` images de suite sans releve frais, la generation reste en marche sur le dernier
+	// releve (memes copies, camera inchangee) au lieu de basculer off/on a chaque image (chaque bascule remet
+	// DLSS-G a zero). Au-dela, generation coupee. KYTY_DLSSG_GRACE=<n> (defaut 8).
+	static const uint32_t grace = [] {
+		const char* v = Env("KYTY_DLSSG_GRACE");
+		return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 8u;
+	}();
 	s.game_frames++;
 	FrameGenInputs::Frame frame;
-	const bool            fresh = s.capture.Take(frame, 2) && s.game_frames > warmup;
+	bool                  fresh  = s.capture.Take(frame, 2) && s.game_frames > warmup;
+	bool                  reused = false;
+	if (fresh) {
+		s.last_frame       = frame;
+		s.last_frame_valid = true;
+		s.missing          = 0;
+	} else if (s.was_on && s.last_frame_valid && s.missing < grace) {
+		s.missing++;
+		frame  = s.last_frame;
+		reused = true;
+		s.hb_reused++;
+	} else {
+		s.missing++;
+		s.hb_no_inputs++;
+	}
+	const bool have = fresh || reused;
 
 	sl::Constants constants {};
-	const bool    reset = !fresh || !s.was_on;
-	FillConstants(constants, fresh ? &frame : nullptr, reset);
-	s.sl_constants(constants, *s.token, sl::ViewportHandle(0));
-	if (fresh && frame.camera) {
+	const bool    reset = !have || !s.was_on;
+	FillConstants(constants, have ? &frame : nullptr, reset);
+	if (const sl::Result rc = s.sl_constants(constants, *s.token, sl::ViewportHandle(0)); rc != sl::Result::eOk) {
+		NoteSlError("slSetConstants", rc);
+	}
+	if (have && frame.camera) {
 		std::memcpy(s.prev_cam, frame.cam, sizeof(s.prev_cam));
 		s.prev_camera_valid = true;
-	} else if (!fresh) {
+	} else if (!have) {
 		s.prev_camera_valid = false;
 	}
 
 	bool on = false;
-	if (fresh) {
+	if (have) {
 		// Copies du releve (R32F et vecteurs), en lecture ; Streamline en fait ses propres copies dans `command`.
 		const auto& depth  = s.capture.Depth();
 		const auto& motion = s.capture.Motion();
@@ -962,16 +1098,23 @@ void PrepareFrame(VkCommandBuffer command) {
 		motion_res.flags        = 0;
 		motion_res.usage        = motion.info.usage;
 		const sl::Extent extent {0, 0, frame.width, frame.height};
+		// Image affichee : ressource nulle permise (Streamline connait l'image presentee), seule la zone compte
+		// (sinon « Invalid backbuffer resource extent (0 x 0) », dlfgPresent.cpp:421).
+		const sl::Extent back_extent {0, 0, s.extent.width, s.extent.height};
 		sl::ResourceTag  tags[] = {
             sl::ResourceTag(&depth_res, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &extent),
             sl::ResourceTag(&motion_res, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &extent),
+            sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &back_extent),
         };
-		const sl::Result r = s.sl_tag(*s.token, sl::ViewportHandle(0), tags, 2,
+		const sl::Result r = s.sl_tag(*s.token, sl::ViewportHandle(0), tags, 3,
 		                              reinterpret_cast<sl::CommandBuffer*>(command));
 		if (r == sl::Result::eOk) {
 			on = true;
+			s.hb_tags_ok++;
 		} else {
 			s.tag_failures++;
+			s.hb_tags_bad++;
+			s.last_error = std::string("slSetTagForFrame -> ") + sl::getResultAsStr(r);
 			static int logged = 0;
 			if (logged++ < 16) {
 				Say("slSetTagForFrame -> %s : generation coupee pour cette image", sl::getResultAsStr(r));

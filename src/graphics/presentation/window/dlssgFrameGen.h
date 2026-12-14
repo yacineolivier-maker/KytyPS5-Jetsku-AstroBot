@@ -21,6 +21,11 @@
 //   KYTY_DLSSG_JITTER_SIGN=-1, KYTY_DLSSG_MVEC_SIGN=1, KYTY_DLSSG_DEPTH_INVERTED=1, KYTY_DLSSG_MVEC_JITTERED=0 :
 //                              reglages des entrees (defauts : ceux valides pour FSR 3 le 30/11).
 //   KYTY_DLSSG_SL_LOG=verbose  journal Streamline detaille (fichier _DLSSG\sl.log a cote de l'executable).
+//   KYTY_DLSSG_GRACE=<n>       images de suite sans releve frais ou la generation reste en marche sur le dernier
+//                              releve (defaut 8) ; au-dela elle est coupee.
+// Journal : les lignes « DLSS-G : » vont aussi dans _DLSSG\dlssg.log a cote de l'executable (ajout, en-tete par
+// session), avec un battement toutes les 10 s (presentations par le mandataire, slDLSSGSetOptions, etat
+// slDLSSGGetState, etiquettes acceptees/refusees, erreurs Streamline).
 
 #include "graphics/host_gpu/vulkanCommon.h"
 
