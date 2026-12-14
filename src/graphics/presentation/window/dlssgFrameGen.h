@@ -25,6 +25,8 @@
 //                              releve (defaut 8) ; au-dela elle est coupee.
 //   KYTY_DLSSG_FOCUS=0         ne rend pas le premier plan a la fenetre du jeu (DLSS-G se coupe sans focus) ;
 //                              par defaut il est rendu seulement s'il est pris par une fenetre de ce processus.
+//   KYTY_DLSSG_FOCUS_START=0   ne donne pas le premier plan a la fenetre du jeu au debut de la generation (defaut :
+//                              une fois, astuce Alt + AttachThreadInput, sauf fenetre ancree dans un autre processus).
 // Journal : les lignes « DLSS-G : » vont aussi dans _DLSSG\dlssg.log a cote de l'executable (ajout, en-tete par
 // session), avec un battement toutes les 10 s (presentations par le mandataire, slDLSSGSetOptions, etat
 // slDLSSGGetState, etiquettes acceptees/refusees, erreurs Streamline).

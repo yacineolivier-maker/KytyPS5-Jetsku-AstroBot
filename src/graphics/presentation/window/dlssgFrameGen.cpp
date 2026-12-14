@@ -15,6 +15,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <tlhelp32.h>
 #include <vulkan/vulkan_win32.h>
 
 #include "3rdparty_local/streamline/sl.h"
@@ -93,6 +94,12 @@ struct State {
 	std::chrono::steady_clock::time_point last_focus_check {};
 	uint64_t                    focus_lost        = 0;       // battements ou la fenetre n'avait pas le focus
 	uint64_t                    focus_given       = 0;       // SetForegroundWindow faits (fenetre de notre processus)
+	bool                        focus_ok          = true;    // dernier etat vu (regle de Streamline)
+	HWND                        focus_logged_fg   = nullptr; // dernier premier plan journalise
+	std::chrono::steady_clock::time_point focus_logged_at {};
+	bool                        focus_start_done  = false;   // premier plan donne au debut de la generation
+	uint64_t                    options_resent    = 0;       // slDLSSGSetOptions(on) renvoyes (focus revenu, 1x)
+	std::chrono::steady_clock::time_point one_since {};      // debut de la serie on avec 1 image presentee
 	PFN_vkCreateWin32SurfaceKHR create_surface    = nullptr;
 	PFN_vkDestroySurfaceKHR     destroy_surface   = nullptr;
 
@@ -531,11 +538,120 @@ std::string WindowText(HWND w) {
 	return out;
 }
 
-// DLSS-G se coupe tant que la fenetre de la chaine n'est pas au premier plan (sl.log, essai du 14/12 15:09 :
-// « dlfgPresent.cpp:2549 shouldInterpolate DLSS-G disabled: window not focused », au moment exact du passage en on,
-// jamais suivi d'une reprise). Verifie toutes les 2 s pendant la generation ; si la fenetre au premier plan appartient
-// a ce processus (fenetre du debloqueur, console...), redonne le premier plan a la fenetre du jeu
-// (KYTY_DLSSG_FOCUS=0 : seulement journaliser). Ne prend jamais le premier plan a une autre application.
+DWORD WindowPid(HWND w) {
+	DWORD pid = 0;
+	if (w != nullptr) {
+		GetWindowThreadProcessId(w, &pid);
+	}
+	return pid;
+}
+
+// Processus parent (meme recherche que Streamline, sl.extra/extra.cpp hasFocus).
+DWORD ParentPid() {
+	static const DWORD parent = [] {
+		DWORD          result = 0;
+		HANDLE         h      = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		PROCESSENTRY32 e {};
+		e.dwSize = sizeof(e);
+		if (h != INVALID_HANDLE_VALUE) {
+			if (Process32First(h, &e)) {
+				do {
+					if (e.th32ProcessID == GetCurrentProcessId()) {
+						result = e.th32ParentProcessID;
+						break;
+					}
+				} while (Process32Next(h, &e));
+			}
+			CloseHandle(h);
+		}
+		return result;
+	}();
+	return parent;
+}
+
+// Regle exacte de Streamline (source sl.extra/extra.cpp, hasFocus, utilisee par DLSS-G pour « window not focused ») :
+// le processus de GetForegroundWindow() doit etre ce processus ou son parent. La fenetre de la chaine n'est PAS
+// comparee : seule compte la fenetre de premier plan (de niveau superieur).
+bool SlHasFocus(HWND fg) {
+	const DWORD pid = WindowPid(fg);
+	return pid == GetCurrentProcessId() || (pid != 0 && pid == ParentPid());
+}
+
+// Parenté de la fenetre du jeu (GetParent, GA_ROOT, GA_ROOTOWNER, pid de chacune) ; signale l'ancrage dans la
+// fenetre d'un autre processus (ex. SetParent par le deck ZETA) : le premier plan est alors celui de ce processus.
+std::string Lineage(HWND w) {
+	if (w == nullptr) {
+		return "fenetre du jeu inconnue";
+	}
+	HWND parent = GetParent(w);
+	HWND root   = GetAncestor(w, GA_ROOT);
+	HWND owner  = GetAncestor(w, GA_ROOTOWNER);
+	char out[512];
+	std::snprintf(out, sizeof(out), "jeu %p (pid %lu) parent %p (pid %lu) racine %p (pid %lu) racine-proprietaire %p (pid %lu) ; "
+	              "processus parent %lu",
+	              static_cast<void*>(w), WindowPid(w), static_cast<void*>(parent), WindowPid(parent),
+	              static_cast<void*>(root), WindowPid(root), static_cast<void*>(owner), WindowPid(owner), ParentPid());
+	std::string text(out);
+	const DWORD me = GetCurrentProcessId();
+	for (HWND a: {root, owner}) {
+		const DWORD pid = WindowPid(a);
+		if (a != nullptr && pid != 0 && pid != me) {
+			text += " ; FENETRE ANCREE dans " + WindowText(a) +
+			        (pid == ParentPid() ? " (processus parent : Streamline le compte comme focus)"
+			                            : " (autre processus : DLSS-G ne verra jamais le focus tant qu'elle y est)");
+			break;
+		}
+	}
+	return text;
+}
+
+// Premier plan donne une fois au debut de la generation (KYTY_DLSSG_FOCUS_START, defaut 1) : astuce Alt +
+// AttachThreadInput, sur la racine de la fenetre du jeu si elle est de ce processus (rien si ancree ailleurs).
+void ForceForegroundOnce() {
+	auto& s = S();
+	if (s.focus_start_done || s.hwnd == nullptr) {
+		return;
+	}
+	s.focus_start_done = true;
+	if (EnvIs("KYTY_DLSSG_FOCUS_START", "0")) {
+		Say("premier plan au demarrage : non (KYTY_DLSSG_FOCUS_START=0) ; %s", Lineage(s.hwnd).c_str());
+		return;
+	}
+	HWND target = GetAncestor(s.hwnd, GA_ROOT);
+	if (target == nullptr) {
+		target = s.hwnd;
+	}
+	if (WindowPid(target) != GetCurrentProcessId()) {
+		Say("premier plan au demarrage : rien fait, %s", Lineage(s.hwnd).c_str());
+		return;
+	}
+	HWND        fg        = GetForegroundWindow();
+	const DWORD fg_thread = fg != nullptr ? GetWindowThreadProcessId(fg, nullptr) : 0;
+	const DWORD my_thread = GetCurrentThreadId();
+	const bool  attached  = fg_thread != 0 && fg_thread != my_thread && AttachThreadInput(my_thread, fg_thread, TRUE) != FALSE;
+	AllowSetForegroundWindow(ASFW_ANY);
+	// Alt enfonce puis relache : Windows autorise alors SetForegroundWindow depuis ce processus.
+	keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0);
+	keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+	if (IsIconic(target)) {
+		ShowWindow(target, SW_RESTORE);
+	}
+	BringWindowToTop(target);
+	const BOOL ok = SetForegroundWindow(target);
+	SetFocus(s.hwnd);
+	if (attached) {
+		AttachThreadInput(my_thread, fg_thread, FALSE);
+	}
+	HWND now = GetForegroundWindow();
+	Say("premier plan au demarrage de la generation : SetForegroundWindow -> %d ; avant %s ; apres %s (focus Streamline %s) ; %s",
+	    ok, WindowText(fg).c_str(), WindowText(now).c_str(), SlHasFocus(now) ? "oui" : "NON", Lineage(s.hwnd).c_str());
+}
+
+// DLSS-G se coupe quand la fenetre de premier plan n'est ni de ce processus ni de son parent (sl.log, essais du
+// 14/12 : « dlfgPresent.cpp:2549 shouldInterpolate DLSS-G disabled: window not focused »). Controle toutes les 2 s
+// pendant la generation : journal a chaque changement de premier plan (et toutes les 30 s s'il reste perdu) ; si le
+// premier plan est une fenetre de ce processus, il est rendu a la fenetre du jeu (KYTY_DLSSG_FOCUS=0 : journal
+// seulement) ; jamais pris a une autre application. Focus revenu : slDLSSGSetOptions(on) renvoye.
 void CheckFocus() {
 	auto& s = S();
 	if (s.hwnd == nullptr) {
@@ -546,30 +662,38 @@ void CheckFocus() {
 		return;
 	}
 	s.last_focus_check = now;
-	HWND fg            = GetForegroundWindow();
-	if (fg == s.hwnd) {
+	HWND       fg      = GetForegroundWindow();
+	const bool focused = SlHasFocus(fg);
+	if (focused) {
+		if (!s.focus_ok) {
+			Say("focus revenu (premier plan %s) : slDLSSGSetOptions(on) renvoye ; %s", WindowText(fg).c_str(),
+			    Lineage(s.hwnd).c_str());
+			s.options_dirty = true;
+			s.options_resent++;
+		}
+		s.focus_ok        = true;
+		s.focus_logged_fg = nullptr;
 		return;
 	}
+	s.focus_ok = false;
 	s.focus_lost++;
-	DWORD pid = 0;
-	if (fg != nullptr) {
-		GetWindowThreadProcessId(fg, &pid);
-	}
-	static const bool fix = !EnvIs("KYTY_DLSSG_FOCUS", "0");
-	const bool        own = pid == GetCurrentProcessId() || GetAncestor(fg, GA_ROOTOWNER) == s.hwnd;
+	static const bool fix  = !EnvIs("KYTY_DLSSG_FOCUS", "0");
+	const bool        own  = WindowPid(fg) == GetCurrentProcessId();
 	bool              done = false;
 	if (fix && own) {
-		done = SetForegroundWindow(s.hwnd) != FALSE;
+		HWND target = GetAncestor(s.hwnd, GA_ROOT);
+		done        = SetForegroundWindow(target != nullptr ? target : s.hwnd) != FALSE;
 		if (done) {
 			s.focus_given++;
 		}
 	}
-	static int logged = 0;
-	if (logged++ < 24) {
-		Say("fenetre du jeu %p sans le focus (DLSS-G se coupe) ; premier plan : %s%s", static_cast<void*>(s.hwnd),
-		    WindowText(fg).c_str(),
+	if (fg != s.focus_logged_fg || now - s.focus_logged_at >= std::chrono::seconds(30)) {
+		s.focus_logged_fg = fg;
+		s.focus_logged_at = now;
+		Say("sans le focus pour Streamline (DLSS-G se coupe) ; premier plan : %s%s ; %s", WindowText(fg).c_str(),
 		    own ? (fix ? (done ? " -> premier plan rendu au jeu" : " -> SetForegroundWindow refuse") : " (KYTY_DLSSG_FOCUS=0)")
-		        : " (autre application : rien fait)");
+		        : " (autre application : rien fait)",
+		    Lineage(s.hwnd).c_str());
 	}
 }
 
@@ -583,7 +707,7 @@ void PeriodicLog() {
 	Say("battement 10 s : presentations par le mandataire SL %llu (erreurs %llu) ; slDLSSGSetOptions %llu appel(s) (dont "
 	    "on %llu, dernier mode %s) ; slDLSSGGetState : etat %s (0x%x), images presentees par image du jeu derniere %u, "
 	    "max %u, moyenne %.2f ; etiquettes acceptees %llu, refusees %llu ; images sans releve %llu, releve repris %llu ; "
-	    "autres erreurs SL %llu (derniere : %s) ; focus perdu %llu controle(s), rendu %llu fois",
+	    "autres erreurs SL %llu (derniere : %s) ; focus perdu %llu controle(s), rendu %llu fois, options on renvoyees %llu",
 	    static_cast<unsigned long long>(s.hb_presents), static_cast<unsigned long long>(s.hb_present_errors),
 	    static_cast<unsigned long long>(s.hb_options), static_cast<unsigned long long>(s.hb_options_on),
 	    s.last_mode_sent == sl::DLSSGMode::eOn ? "on" : "off", StatusText(s.last_status).c_str(), s.last_status,
@@ -592,8 +716,9 @@ void PeriodicLog() {
 	    static_cast<unsigned long long>(s.hb_tags_ok), static_cast<unsigned long long>(s.hb_tags_bad),
 	    static_cast<unsigned long long>(s.hb_no_inputs), static_cast<unsigned long long>(s.hb_reused),
 	    static_cast<unsigned long long>(s.hb_sl_errors), s.last_error.empty() ? "aucune" : s.last_error.c_str(),
-	    static_cast<unsigned long long>(s.focus_lost), static_cast<unsigned long long>(s.focus_given));
-	s.focus_lost = s.focus_given = 0;
+	    static_cast<unsigned long long>(s.focus_lost), static_cast<unsigned long long>(s.focus_given),
+	    static_cast<unsigned long long>(s.options_resent));
+	s.focus_lost = s.focus_given = s.options_resent = 0;
 	Say("totaux : images generees %llu, presentees %llu | images du jeu %llu (generation %llu, coupee %llu), releves %llu, "
 	    "etiquettes refusees %llu, VRAM DLSS-G ~%llu Mo",
 	    static_cast<unsigned long long>(s.generated), static_cast<unsigned long long>(s.presented),
@@ -970,8 +1095,9 @@ bool CreateSurface(VkInstance instance, void* hinstance, void* hwnd, VkSurfaceKH
 	if (r == VK_SUCCESS) {
 		s.hwnd = static_cast<HWND>(hwnd);
 	}
-	Say("surface par le mandataire Streamline -> %d ; fenetre %s ; premier plan %s", static_cast<int>(r),
-	    WindowText(static_cast<HWND>(hwnd)).c_str(), WindowText(GetForegroundWindow()).c_str());
+	Say("surface par le mandataire Streamline -> %d ; fenetre %s ; premier plan %s ; %s", static_cast<int>(r),
+	    WindowText(static_cast<HWND>(hwnd)).c_str(), WindowText(GetForegroundWindow()).c_str(),
+	    Lineage(static_cast<HWND>(hwnd)).c_str());
 	return r == VK_SUCCESS;
 }
 
@@ -1198,10 +1324,21 @@ void PrepareFrame(VkCommandBuffer command) {
 			NoteSlError("slSetTagForFrame(image affichee)", rb);
 		}
 	}
-	SendOptions(on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff);
 	if (on) {
+		ForceForegroundOnce();
 		CheckFocus();
+		// Mode on mais toujours 1 image presentee par image du jeu depuis 5 s : options renvoyees (au plus toutes les
+		// 5 s), pour que Streamline reevalue.
+		const auto now = std::chrono::steady_clock::now();
+		if (s.mode_sent != sl::DLSSGMode::eOn || s.last_frames_presented > 1) {
+			s.one_since = now;
+		} else if (now - s.one_since >= std::chrono::seconds(5)) {
+			s.one_since     = now;
+			s.options_dirty = true;
+			s.options_resent++;
+		}
 	}
+	SendOptions(on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff);
 	(on ? s.frames_on : s.frames_off)++;
 	s.was_on = on;
 }
