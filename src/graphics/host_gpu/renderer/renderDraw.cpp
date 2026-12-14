@@ -38,6 +38,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/window/dlssSuperRes.h"
 #include "graphics/presentation/window/frameGenInputs.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
@@ -5233,11 +5234,160 @@ bool RenderExecutor::NativeS1Emit(uint64_t submit_id, CommandBuffer& buffer, con
 	return true;
 }
 
+namespace {
+
+// Astro Bot PC (14/12, KYTY_DLSS_SR, dlssSuperRes.h) : cibles ecrites par la passe d'agrandissement precedente
+// (l'historique du jeu se reconnait parmi les textures lues) et decalages d'image recents (sequence de jitter).
+struct DlssSrPassMemory {
+	std::mutex                 mutex;
+	std::array<ImageId, 8>     previous_targets {};
+	uint32_t                   previous_count = 0;
+	std::array<float, 64>      jitter {};
+	uint32_t                   jitter_count = 0;
+	uint64_t                   passes       = 0;
+	uint64_t                   passes_logged = 0;
+};
+
+DlssSrPassMemory& DlssSrMemory() {
+	static DlssSrPassMemory m;
+	return m;
+}
+
+// KYTY_DLSS_SR=releve : une fois par seconde, tout ce qui sert a confirmer la conception, dans _DLSS\dlss-sr.log.
+// Aucune commande GPU.
+void DlssSrReleve(TextureCache& cache, const DrawRenderState& state, const PreparedBindings& pixel, const uint32_t* cb,
+                  uint64_t cb_size, ImageId mv_id, ImageId depth_id) {
+	namespace Sr = DlssSr;
+	auto& mem = DlssSrMemory();
+	std::scoped_lock lock(mem.mutex);
+	mem.passes++;
+	if (mem.jitter_count < 32) {
+		std::memcpy(&mem.jitter[mem.jitter_count * 2], cb, 2 * sizeof(float));
+		mem.jitter_count++;
+	}
+	const auto remember_targets = [&] {
+		mem.previous_count = 0;
+		for (uint32_t i = 0; i < state.color_count && mem.previous_count < mem.previous_targets.size(); i++) {
+			mem.previous_targets[mem.previous_count++] = state.color_info[i].image_id;
+		}
+	};
+	if (!Sr::LogDue()) {
+		remember_targets();
+		return;
+	}
+	char        f[24];
+	const auto  fmt_name = [&](vk::Format format) { return Sr::FormatName(static_cast<uint32_t>(format), f); };
+	const auto  usage    = [](const Image& image) {
+        return static_cast<uint32_t>(static_cast<VkImageUsageFlags>(image.backing.usage));
+	};
+	float jitter_uv[2];
+	std::memcpy(jitter_uv, cb, sizeof(jitter_uv));
+	const uint32_t width  = cb[6];
+	const uint32_t height = cb[7];
+	Sr::Log("--- passe 0x2936e5eca99d75e7 : %" PRIu64 " passe(s) depuis le dernier releve, rendu CB0 %ux%u, "
+	        "jitter UV (%.6f, %.6f) = (%.4f, %.4f) px ; %u cible(s), %zu texture(s), %zu tampon(s)",
+	        mem.passes - mem.passes_logged, width, height, jitter_uv[0], jitter_uv[1], jitter_uv[0] * width,
+	        jitter_uv[1] * height, state.color_count, pixel.images.size(), pixel.buffer_sources.size());
+	mem.passes_logged = mem.passes;
+	{
+		std::string line = fmt::format("CB0 ({} octets) :", cb_size);
+		const uint64_t dwords = std::min<uint64_t>(cb_size / 4, 24);
+		for (uint64_t i = 0; i < dwords; i++) {
+			float v;
+			std::memcpy(&v, &cb[i], sizeof(v));
+			line += fmt::format(" [{}]={:08x}/{:g}", i, cb[i], v);
+		}
+		Sr::Log("%s", line.c_str());
+	}
+	{
+		std::string line = fmt::format("jitter des {} dernieres passes (UV) :", mem.jitter_count);
+		for (uint32_t i = 0; i < mem.jitter_count; i++) {
+			line += fmt::format(" ({:.5f},{:.5f})", mem.jitter[i * 2], mem.jitter[i * 2 + 1]);
+		}
+		Sr::Log("%s", line.c_str());
+		mem.jitter_count = 0;
+	}
+	for (size_t i = 0; i < pixel.buffer_sources.size(); i++) {
+		Sr::Log("tampon %zu : adresse 0x%" PRIx64 ", %" PRIu64 " octets", i, pixel.buffer_sources[i].address,
+		        pixel.buffer_sources[i].size);
+	}
+	for (size_t i = 0; i < pixel.images.size(); i++) {
+		const auto& b     = pixel.images[i];
+		Image*      image = b.image_id ? cache.TryGetImage(b.image_id) : nullptr;
+		std::string notes;
+		if (b.image_id == mv_id) {
+			notes += " [= vecteurs (texture 0)]";
+		}
+		if (depth_id && b.image_id == depth_id) {
+			notes += " [= profondeur appariee]";
+		}
+		for (uint32_t t = 0; t < mem.previous_count; t++) {
+			if (b.image_id == mem.previous_targets[t]) {
+				notes += fmt::format(" [= cible {} de la passe precedente : historique ?]", t);
+			}
+		}
+		for (uint32_t t = 0; t < state.color_count; t++) {
+			if (b.image_id == state.color_info[t].image_id) {
+				notes += fmt::format(" [= cible {} de cette passe !]", t);
+			}
+		}
+		if (image == nullptr) {
+			Sr::Log("texture %zu : id %u, image introuvable%s", i, b.image_id.index, notes.c_str());
+			continue;
+		}
+		char f2[24];
+		Sr::Log("texture %zu : id %u, image %ux%u (niveaux %u, couches %u) %s usage 0x%x ; invite %ux%u %s, vue niveau "
+		        "%u couche %u format %s ; disposition %d%s",
+		        i, b.image_id.index, image->info.extent.width, image->info.extent.height, image->info.resources.levels,
+		        image->info.resources.layers, fmt_name(image->backing.format), usage(*image), b.desc.info.extent.width,
+		        b.desc.info.extent.height, Sr::FormatName(static_cast<uint32_t>(b.desc.info.pixel_format), f2),
+		        b.desc.view_info.base_level, b.desc.view_info.base_layer,
+		        Sr::FormatName(static_cast<uint32_t>(b.desc.view_info.format), f2), static_cast<int>(b.layout),
+		        notes.c_str());
+	}
+	for (uint32_t t = 0; t < state.color_count; t++) {
+		const auto& c     = state.color_info[t];
+		Image*      image = c.image_id ? cache.TryGetImage(c.image_id) : nullptr;
+		const auto  ext   = c.Extent();
+		if (image == nullptr) {
+			Sr::Log("cible %u : id %u, invite %ux%u niveau %u couche %u, image introuvable", t, c.image_id.index,
+			        ext.width, ext.height, c.guest_mip_level, c.guest_array_layer);
+			continue;
+		}
+		Sr::Log("cible %u : id %u, invite %ux%u niveau %u couche %u ; image %ux%u (niveaux %u, couches %u) %s usage 0x%x "
+		        "(stockage %s, copie vers %s)",
+		        t, c.image_id.index, ext.width, ext.height, c.guest_mip_level, c.guest_array_layer,
+		        image->info.extent.width, image->info.extent.height, image->info.resources.levels,
+		        image->info.resources.layers, fmt_name(image->backing.format), usage(*image),
+		        (usage(*image) & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ? "oui" : "non",
+		        (usage(*image) & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0 ? "oui" : "non");
+	}
+	const auto log_depth = [&](const char* what, ImageId id) {
+		Image* image = id ? cache.TryGetImage(id) : nullptr;
+		if (image == nullptr) {
+			Sr::Log("%s : %s", what, id ? "image introuvable" : "aucune");
+			return;
+		}
+		Sr::Log("%s : id %u, image %ux%u %s usage 0x%x", what, id.index, image->info.extent.width,
+		        image->info.extent.height, fmt_name(image->backing.format), usage(*image));
+	};
+	log_depth("profondeur appariee aux vecteurs", depth_id);
+	log_depth("profondeur liee a la passe", state.depth_info.image_id);
+	remember_targets();
+}
+
+} // namespace
+
 // Astro Bot PC (30/11, piste c) : voir fsr3FrameGen.h (reperes d'AstroHybrid, GPL-2.0, usage prive).
 // 14/12 : releve commun FSR 3 / DLSS-G (frameGenInputs.h), celui de FrameGenInputs::Current().
+// 14/12 : aussi DLSS SR (dlssSuperRes.h, KYTY_DLSS_SR) ; sans KYTY_DLSS_SR, comportement inchange.
 void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& state, GraphicsBindings& bindings) {
 	auto* capture = FrameGenInputs::Current();
-	if (capture == nullptr) {
+	if (capture != nullptr && !capture->Accepting()) {
+		capture = nullptr;
+	}
+	const auto sr_mode = DlssSr::GetMode();
+	if (capture == nullptr && sr_mode == DlssSr::Mode::Off) {
 		return;
 	}
 	struct DepthPair {
@@ -5275,6 +5425,9 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 	auto& pixel = *bindings.pixel;
 	// 2. La camera : constantes par vue de 576 octets, projection perspective 16:9 a l'octet 128, vue ensuite.
 	for (const auto& source: pixel.buffer_sources) {
+		if (capture == nullptr) {
+			break;
+		}
 		if (source.address == 0 || source.size != 576) {
 			continue;
 		}
@@ -5309,6 +5462,12 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 		}
 	}
 	auto&  cache = m_context.GetTextureCache();
+	if (sr_mode == DlssSr::Mode::Releve) [[unlikely]] {
+		DlssSrReleve(cache, state, pixel, cb, pixel.buffer_sources[0].size, mv_id, depth_id);
+	}
+	if (capture == nullptr) {
+		return;
+	}
 	Image* mv    = mv_id ? cache.TryGetImage(mv_id) : nullptr;
 	Image* depth = depth_id ? cache.TryGetImage(depth_id) : nullptr;
 	if (mv == nullptr || depth == nullptr || !mv->backing.image || !depth->backing.image) {
@@ -5684,7 +5843,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 
 	// Astro Bot PC (30/11, piste c, fsr3FrameGen.h) : entrees reelles de la generation d'images FSR 3 ou DLSS-G
 	// (14/12, frameGenInputs.h).
-	if (FrameGenInputs::Current() != nullptr && FrameGenInputs::Current()->Accepting()) [[unlikely]] {
+	// 14/12 : aussi DLSS SR (dlssSuperRes.h), seulement avec KYTY_DLSS_SR.
+	if ((FrameGenInputs::Current() != nullptr && FrameGenInputs::Current()->Accepting()) ||
+	    DlssSr::GetMode() != DlssSr::Mode::Off) [[unlikely]] {
 		Fsr3InputsHook(buffer, state, bindings);
 	}
 
