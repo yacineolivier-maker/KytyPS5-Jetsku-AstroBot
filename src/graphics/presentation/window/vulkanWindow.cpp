@@ -31,6 +31,7 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
+#include "graphics/presentation/window/dlssSuperRes.h"
 #include "graphics/presentation/window/dlssgFrameGen.h"
 #include "graphics/presentation/window/fsr3FrameGen.h"
 #include "graphics/presentation/window/hostImportProbe.h"
@@ -1900,6 +1901,8 @@ void WindowContext::CreateVulkan() {
 	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
 	// Astro Bot PC (KYTY_DLSSG) : extensions d'instance de Streamline (rien sans KYTY_DLSSG=1).
 	Dlssg::AppendInstanceExtensions(r.required_extensions, r.available_extensions);
+	// Astro Bot PC (KYTY_DLSS_SR=dlaa|on) : extensions d'instance de NGX (rien sans la variable).
+	DlssSr::AppendInstanceExtensions(r.required_extensions, r.available_extensions);
 	VulkanCheckInstanceVersion();
 
 	vk::ApplicationInfo app_info {};
@@ -2192,6 +2195,8 @@ void WindowContext::CreateVulkan() {
 		HostImportProbe::AppendDeviceExtension(device_extensions, available_extensions);
 		// Astro Bot PC (KYTY_DLSSG) : extensions de peripherique de Streamline (rien sans KYTY_DLSSG=1).
 		Dlssg::AppendDeviceExtensions(device_extensions, available_extensions);
+		// Astro Bot PC (KYTY_DLSS_SR=dlaa|on) : extensions de peripherique de NGX (rien sans la variable).
+		DlssSr::AppendDeviceExtensions(device_extensions, available_extensions);
 	}
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);

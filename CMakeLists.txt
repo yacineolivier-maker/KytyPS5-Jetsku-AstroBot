@@ -595,7 +595,22 @@ if (WIN32 AND KYTY_AFTERMATH_SDK AND EXISTS "${KYTY_AFTERMATH_SDK}/include/GFSDK
 	message(STATUS "Nsight Aftermath: GPU crash dumps available (KYTY_AFTERMATH=1), SDK ${KYTY_AFTERMATH_SDK}")
 endif()
 
+# Astro Bot PC (KYTY_DLSS_SR=dlaa|on, window/dlssSuperRes.cpp) : DLSS SR par NGX, seulement avec le SDK NGX de NVIDIA
+# (licence NVIDIA, hors du depot ; en-tetes include/ et bibliotheque lib/Windows_x86_64/nvsdk_ngx_d.lib, CRT dynamique).
+# Sans lui, dlssSuperRes.cpp se compile sans NGX (releve seul, repli journalise pour dlaa/on).
+set(KYTY_NGX_SDK "" CACHE PATH "SDK NGX de NVIDIA (optionnel, Windows) pour KYTY_DLSS_SR")
+set(kyty_ngx_libraries "")
+if (WIN32 AND KYTY_NGX_SDK AND EXISTS "${KYTY_NGX_SDK}/include/nvsdk_ngx_vk.h"
+    AND EXISTS "${KYTY_NGX_SDK}/lib/Windows_x86_64/nvsdk_ngx_d.lib")
+	set_source_files_properties("${KYTY_SOURCE_DIR}/graphics/presentation/window/dlssSuperRes.cpp" PROPERTIES
+		INCLUDE_DIRECTORIES "${KYTY_NGX_SDK}/include"
+		COMPILE_DEFINITIONS KYTY_HAVE_NGX=1)
+	set(kyty_ngx_libraries "${KYTY_NGX_SDK}/lib/Windows_x86_64/nvsdk_ngx_d.lib")
+	message(STATUS "DLSS SR : SDK NGX ${KYTY_NGX_SDK}")
+endif()
+
 set(kyty_emulator_link_libraries common Vulkan::Headers spirv-tools-opt spirv-tools SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus libzstd_static OpenXR::openxr_loader)
+list(APPEND kyty_emulator_link_libraries ${kyty_ngx_libraries})
 
 # Linux system libraries.
 if(LINUX)

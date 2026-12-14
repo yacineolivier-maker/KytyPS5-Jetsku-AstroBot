@@ -403,6 +403,14 @@ public:
 	void PushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages, uint32_t size,
 	                   const void* data);
 	void InvalidatePushConstants() const { m_push_constants.valid = false; }
+	// Astro Bot PC (KYTY_DLSS_SR) : des commandes etrangeres (NGX) ont ete enregistrees par Handle() ; pipelines,
+	// ensembles de descripteurs et constantes lies ne sont plus ceux que ce tampon croit.
+	void ForgetBoundState() {
+		m_bound_pipelines = {};
+		InvalidateDescriptors(vk::PipelineBindPoint::eGraphics);
+		InvalidateDescriptors(vk::PipelineBindPoint::eCompute);
+		m_push_constants.valid = false;
+	}
 
 	// Native handle for recording any command. Records pending batched barriers first.
 	[[nodiscard]] vk::CommandBuffer Handle() const;
@@ -1239,7 +1247,10 @@ private:
 	};
 	// Astro Bot PC (30/11, piste c, fsr3FrameGen.h) : profondeur par cible, camera, et relevé des entrees de
 	// FSR 3 a la passe d'agrandissement temporel du jeu.
-	void Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& state, GraphicsBindings& bindings);
+	// 14/12 : aussi DLSS SR (dlssSuperRes.h) ; vrai : la sortie de la passe est ecrite, le dessin est a sauter.
+	bool Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& state, GraphicsBindings& bindings);
+	bool DlssSrReplace(CommandBuffer& buffer, DrawRenderState& state, const PreparedBindings& pixel, Image* mv,
+	                   Image* depth, const float jitter_uv[2], uint32_t width, uint32_t height);
 
 	// Resolves into `binding` (image, description) in place; its view and mip views are left
 	// for RebindImages. Writing in place avoids copying the ~0.5 KB description twice.

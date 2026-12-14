@@ -5381,14 +5381,14 @@ void DlssSrReleve(TextureCache& cache, const DrawRenderState& state, const Prepa
 // Astro Bot PC (30/11, piste c) : voir fsr3FrameGen.h (reperes d'AstroHybrid, GPL-2.0, usage prive).
 // 14/12 : releve commun FSR 3 / DLSS-G (frameGenInputs.h), celui de FrameGenInputs::Current().
 // 14/12 : aussi DLSS SR (dlssSuperRes.h, KYTY_DLSS_SR) ; sans KYTY_DLSS_SR, comportement inchange.
-void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& state, GraphicsBindings& bindings) {
+bool RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& state, GraphicsBindings& bindings) {
 	auto* capture = FrameGenInputs::Current();
 	if (capture != nullptr && !capture->Accepting()) {
 		capture = nullptr;
 	}
 	const auto sr_mode = DlssSr::GetMode();
 	if (capture == nullptr && sr_mode == DlssSr::Mode::Off) {
-		return;
+		return false;
 	}
 	struct DepthPair {
 		ImageId color;
@@ -5420,7 +5420,7 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 		}
 	}
 	if (!state.ps_active || !bindings.pixel.has_value()) {
-		return;
+		return false;
 	}
 	auto& pixel = *bindings.pixel;
 	// 2. La camera : constantes par vue de 576 octets, projection perspective 16:9 a l'octet 128, vue ensuite.
@@ -5444,7 +5444,7 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 	const auto* program = state.ps_input_info.stage.program;
 	if (program == nullptr || program->shader_hash != 0x2936e5eca99d75e7ull || pixel.images.size() < 2 ||
 	    pixel.buffer_sources.empty() || pixel.buffer_sources[0].address == 0 || pixel.buffer_sources[0].size < 32) {
-		return;
+		return false;
 	}
 	const auto* cb = reinterpret_cast<const uint32_t*>(pixel.buffer_sources[0].address);
 	float       jitter_uv[2];
@@ -5465,12 +5465,15 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 	if (sr_mode == DlssSr::Mode::Releve) [[unlikely]] {
 		DlssSrReleve(cache, state, pixel, cb, pixel.buffer_sources[0].size, mv_id, depth_id);
 	}
+	Image*     mv           = mv_id ? cache.TryGetImage(mv_id) : nullptr;
+	Image*     depth        = depth_id ? cache.TryGetImage(depth_id) : nullptr;
+	const bool inputs_found = mv != nullptr && depth != nullptr && mv->backing.image && depth->backing.image;
+	const bool sr_replace   = sr_mode == DlssSr::Mode::Dlaa || sr_mode == DlssSr::Mode::On;
 	if (capture == nullptr) {
-		return;
+		return sr_replace && DlssSrReplace(buffer, state, pixel, inputs_found ? mv : nullptr,
+		                                   inputs_found ? depth : nullptr, jitter_uv, width, height);
 	}
-	Image* mv    = mv_id ? cache.TryGetImage(mv_id) : nullptr;
-	Image* depth = depth_id ? cache.TryGetImage(depth_id) : nullptr;
-	if (mv == nullptr || depth == nullptr || !mv->backing.image || !depth->backing.image) {
+	if (!inputs_found) {
 		static bool said = false;
 		if (!said) {
 			said = true;
@@ -5478,7 +5481,7 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 			            "(une fois)\n");
 			std::fflush(stdout);
 		}
-		return;
+		return sr_replace && DlssSrReplace(buffer, state, pixel, nullptr, nullptr, jitter_uv, width, height);
 	}
 	m_context.GetCommandScheduler().EndRendering();
 	const vk::CommandBuffer cmd = buffer.Handle();
@@ -5494,6 +5497,175 @@ void RenderExecutor::Fsr3InputsHook(CommandBuffer& buffer, DrawRenderState& stat
 		return in;
 	};
 	capture->Record(static_cast<VkCommandBuffer>(cmd), input(*depth), input(*mv), jitter_uv, width, height);
+	return sr_replace && DlssSrReplace(buffer, state, pixel, mv, depth, jitter_uv, width, height);
+}
+
+// Astro Bot PC (14/12, KYTY_DLSS_SR=dlaa|on, dlssSuperRes.h) : DLSS SR a la place de la passe d'agrandissement du
+// jeu. Entrees : couleur (texture lue a la taille de rendu, ni vecteurs ni historique), profondeur appariee, vecteurs
+// (texture 0), jitter (CB0 0-1), taille de rendu (CB0 6-7). Sorties : cible 0 (et cible 1 si meme format et taille,
+// KYTY_DLSS_SR_HISTORY). Vrai : sortie ecrite, le dessin est a sauter. Faux : rien de change pour le dessin du jeu
+// (repli journalise).
+bool RenderExecutor::DlssSrReplace(CommandBuffer& buffer, DrawRenderState& state, const PreparedBindings& pixel,
+                                   Image* mv, Image* depth, const float jitter_uv[2], uint32_t width,
+                                   uint32_t height) {
+	auto& cache = m_context.GetTextureCache();
+	auto& mem   = DlssSrMemory();
+	static const int forced_color = [] {
+		const char* v = std::getenv("KYTY_DLSS_SR_COLOR");
+		return v != nullptr && v[0] != '\0' ? std::atoi(v) : -1;
+	}();
+	static const bool write_history = [] {
+		const char* v = std::getenv("KYTY_DLSS_SR_HISTORY");
+		return v == nullptr || std::strcmp(v, "0") != 0;
+	}();
+
+	// 1. Couleur d'entree : la texture forcee, sinon la premiere (apres la 0) qui n'est ni les vecteurs ni une cible
+	// de la passe precedente (historique), couvre la taille de rendu et n'est pas une profondeur ; R16G16B16A16
+	// flottant de preference.
+	ImageId color_id {};
+	int     color_index = -1;
+	int     candidates  = 0;
+	bool    color_preferred = false;
+	{
+		std::scoped_lock lock(mem.mutex);
+		const auto       is_previous_target = [&](ImageId id) {
+            for (uint32_t t = 0; t < mem.previous_count; t++) {
+                if (mem.previous_targets[t] == id) {
+                    return true;
+                }
+            }
+            return false;
+		};
+		const ImageId mv_id = mv != nullptr ? pixel.images[0].image_id : ImageId {};
+		for (size_t i = 1; i < pixel.images.size(); i++) {
+			const auto& b     = pixel.images[i];
+			Image*      image = b.image_id ? cache.TryGetImage(b.image_id) : nullptr;
+			if (forced_color >= 0) {
+				if (static_cast<int>(i) == forced_color && image != nullptr) {
+					color_id    = b.image_id;
+					color_index = static_cast<int>(i);
+				}
+				continue;
+			}
+			if (image == nullptr || !image->backing.image || b.image_id == pixel.images[0].image_id ||
+			    (mv_id && b.image_id == mv_id) || is_previous_target(b.image_id) ||
+			    image->info.extent.width < width || image->info.extent.height < height) {
+				continue;
+			}
+			const auto format = image->backing.format;
+			if (format == vk::Format::eD32Sfloat || format == vk::Format::eD32SfloatS8Uint ||
+			    format == vk::Format::eD24UnormS8Uint || format == vk::Format::eD16Unorm) {
+				continue;
+			}
+			candidates++;
+			const bool preferred = format == vk::Format::eR16G16B16A16Sfloat;
+			if (color_index < 0 || (preferred && !color_preferred)) {
+				color_id        = b.image_id;
+				color_index     = static_cast<int>(i);
+				color_preferred = preferred;
+			}
+		}
+		// L'historique de l'image suivante se reconnait a ces cibles.
+		mem.previous_count = 0;
+		for (uint32_t i = 0; i < state.color_count && mem.previous_count < mem.previous_targets.size(); i++) {
+			mem.previous_targets[mem.previous_count++] = state.color_info[i].image_id;
+		}
+	}
+	{
+		static int said_choice = -2;
+		if (said_choice != color_index) {
+			said_choice = color_index;
+			DlssSr::Log("couleur d'entree : texture %d (%d candidate(s)%s)", color_index, candidates,
+			            forced_color >= 0 ? ", forcee par KYTY_DLSS_SR_COLOR" : "");
+		}
+	}
+	Image* color = color_id ? cache.TryGetImage(color_id) : nullptr;
+
+	// 2. Sorties.
+	if (state.color_count == 0 || !state.color_info[0].image_id) {
+		DlssSr::NoteFallback("passe sans cible de couleur");
+		return false;
+	}
+	const auto& out_info = state.color_info[0];
+	Image*      out      = cache.TryGetImage(out_info.image_id);
+	Image*      history  = nullptr;
+	if (write_history && state.color_count >= 2 && state.color_info[1].image_id &&
+	    state.color_info[1].image_id != out_info.image_id) {
+		Image*     h    = cache.TryGetImage(state.color_info[1].image_id);
+		const auto e0   = out_info.Extent();
+		const auto e1   = state.color_info[1].Extent();
+		const bool same = h != nullptr && out != nullptr && h->backing.image && h->backing.format == out->backing.format &&
+		                  e0 == e1 &&
+		                  (static_cast<VkImageUsageFlags>(h->backing.usage) & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+		static bool said = false;
+		if (!said) {
+			said = true;
+			DlssSr::Log("2e cible de la passe : %s", same ? "ecrite aussi (meme format et taille)"
+			                                               : "non ecrite (format, taille ou usage differents)");
+		}
+		history = same ? h : nullptr;
+	}
+
+	const auto game_image = [](const Image* image, uint32_t w, uint32_t h, uint32_t mip, uint32_t layer) {
+		DlssSr::GameImage g;
+		if (image == nullptr || !image->backing.image) {
+			return g;
+		}
+		g.image  = static_cast<VkImage>(image->backing.image);
+		g.format = static_cast<VkFormat>(image->backing.format);
+		g.width  = w;
+		g.height = h;
+		g.usage  = static_cast<uint32_t>(static_cast<VkImageUsageFlags>(image->backing.usage));
+		g.mip    = mip;
+		g.layer  = layer;
+		return g;
+	};
+	const auto texture = [&](const Image* image) {
+		return image != nullptr ? game_image(image, image->info.extent.width, image->info.extent.height, 0, 0)
+		                        : DlssSr::GameImage {};
+	};
+	DlssSr::Inputs in;
+	in.color        = texture(color);
+	in.depth        = texture(depth);
+	in.motion       = texture(mv);
+	const auto oe   = out_info.Extent();
+	in.output       = game_image(out, oe.width, oe.height, out_info.guest_mip_level, out_info.guest_array_layer);
+	if (history != nullptr) {
+		const auto& hi = state.color_info[1];
+		const auto  he = hi.Extent();
+		in.history     = game_image(history, he.width, he.height, hi.guest_mip_level, hi.guest_array_layer);
+	}
+	in.jitter_uv[0] = jitter_uv[0];
+	in.jitter_uv[1] = jitter_uv[1];
+	in.width        = width;
+	in.height       = height;
+	if (const char* why = DlssSr::Refuse(in)) {
+		DlssSr::NoteFallback(why);
+		return false;
+	}
+
+	// 3. Dispositions suivies par l'emulateur : entrees en lecture, sorties en destination de copie.
+	m_context.GetCommandScheduler().EndRendering();
+	const vk::CommandBuffer cmd = buffer.Handle();
+	color->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
+	mv->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
+	depth->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {}, cmd);
+	out->Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, cmd);
+	if (history != nullptr) {
+		history->Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, cmd);
+	}
+	const bool ok = DlssSr::Evaluate(buffer.GetGraphics(), static_cast<VkCommandBuffer>(cmd), in);
+	// NGX a lie ses pipelines de calcul, descripteurs et constantes dans ce tampon.
+	buffer.ForgetBoundState();
+	CpParForgetCommandShadows();
+	if (!ok) {
+		return false;
+	}
+	cache.MarkGpuWritten(out_info.image_id);
+	if (history != nullptr) {
+		cache.MarkGpuWritten(state.color_info[1].image_id);
+	}
+	return true;
 }
 
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
@@ -5846,7 +6018,17 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// 14/12 : aussi DLSS SR (dlssSuperRes.h), seulement avec KYTY_DLSS_SR.
 	if ((FrameGenInputs::Current() != nullptr && FrameGenInputs::Current()->Accepting()) ||
 	    DlssSr::GetMode() != DlssSr::Mode::Off) [[unlikely]] {
-		Fsr3InputsHook(buffer, state, bindings);
+		if (Fsr3InputsHook(buffer, state, bindings)) {
+			// KYTY_DLSS_SR : DLSS a ecrit la sortie de la passe, le dessin du jeu est saute. Rien n'a ete lie pour lui ;
+			// aucun enregistrement de dessins ne peut etre poursuivi ni rappele a travers (comme KYTY_PIPELINE_SKIP).
+			m_run.valid        = false;
+			m_run_active       = false;
+			m_run_targets_kept = false;
+			for (auto& record: m_run_kept) {
+				record.valid = false;
+			}
+			return;
+		}
 	}
 
 	// KYTY_LOD_STATS_PLAIN_VARIANT: without a mip-statistics counter on any image the pixel
