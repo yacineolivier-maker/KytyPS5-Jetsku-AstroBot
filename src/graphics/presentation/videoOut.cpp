@@ -874,6 +874,29 @@ void VideoOutDriver::Impl::VblankEnd() {
 // refresh rate changes. Independent of KYTY_PRESENT_PORT_UNLOCKED, which only changes FlipQueue::Flip.
 static Live::Switch g_present_abs_vblank("KYTY_PRESENT_ABS_VBLANK", Live::ParseDefaultOff);
 
+// Astro Bot PC (14/12) : KYTY_FLIP_CAP_HZ=<n> (interrupteur live, défaut 0 = désactivé, 10..360) :
+// plafond strict des flips à n par seconde, sur une grille régulière (25 -> une image toutes les 40 ms,
+// que DLSS-G double ensuite à 50 pour un écran à 100 Hz).
+// Cause du dépassement constaté avec --vblank-frequency 25 : Config::GetVblankFrequency() borne la
+// fréquence à [30, 360] (emulatorConfig.cpp), donc le vblank tournait en fait à 30 Hz. Le jeu, réglé à
+// 25, alternait alors des images de 33 et 67 ms (pire_image_ms 66-67 dans trace.csv) : 25 i/s en moyenne
+// par minute, mais des rafales de 14-15 images par demi-seconde (relevé « ips » de 26 à 30).
+// Choix : faire battre le vblank virtuel lui-même à min(n, fréquence vblank), sur l'échelle de temps
+// absolue de KYTY_PRESENT_ABS_VBLANK (un vblank manqué est sauté, jamais rattrapé par des vblanks
+// collés qui regroupent les flips), et sans la présentation entre deux vblanks du mode Immediate.
+// FlipQueue::Flip n'est appelé qu'une fois par vblank, donc au plus un flip toutes les 1/n s, calé sur
+// la grille. Rien n'attend sur le fil invité : un flip arrivé après un vblank reste en file jusqu'au
+// suivant (le jeu attend déjà ses événements de flip/vblank comme sur console). La présentation hôte
+// ne change pas : avec KYTY_DLSSG=1 elle passe toujours par les proxys Streamline depuis ce fil.
+// Un plafond au-dessus de la fréquence vblank ne change rien (le vblank reste à sa fréquence).
+static Live::Switch g_flip_cap_hz("KYTY_FLIP_CAP_HZ", [](const char* value) -> int64_t {
+	if (value == nullptr) {
+		return 0;
+	}
+	const auto hz = std::strtoul(value, nullptr, 10);
+	return hz == 0 ? 0 : static_cast<int64_t>(std::clamp(hz, 10ul, 360ul));
+});
+
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	// A 120 Hz timer loop that blocks between vblanks; it presents and fires the flip events the
 	// guest waits for. Its only spin is the last <= 50 us of a vblank wait (SleepMicro).
@@ -905,12 +928,14 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		if ((++placement_count & 7u) == 0u) {
 			Common::SamplePlacement(Common::ThreadRole::Host);
 		}
-		const bool absolute    = g_present_abs_vblank.On();
+		const auto flip_cap    = static_cast<uint32_t>(g_flip_cap_hz.Get()); // KYTY_FLIP_CAP_HZ
+		const bool absolute    = g_present_abs_vblank.On() || flip_cap != 0;
 		bool       behind      = false; // a vblank deadline was missed: may present a blank frame
 		uint64_t   frame_begin = 0;
 		uint64_t   period      = 1;
 		if (absolute) {
-			const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
+			const auto refresh = flip_cap != 0 ? std::min(flip_cap, Config::GetVblankFrequency())
+			                                   : std::max(Config::GetVblankFrequency(), 1u);
 			const auto now     = Common::Timer::QueryPerformanceCounter();
 			if (!abs_active || refresh != abs_refresh) {
 				abs_active  = true;
@@ -932,7 +957,8 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 					deadline = deadline_for(++abs_index);
 				}
 			}
-			if (Config::GetPresentMode() == Config::PresentMode::Immediate &&
+			// Plafond KYTY_FLIP_CAP_HZ : jamais de flip entre deux vblanks.
+			if (flip_cap == 0 && Config::GetPresentMode() == Config::PresentMode::Immediate &&
 			    !m_presenter.IsGuestPaused()) {
 				// Present each ready flip as it arrives; the guest's vblank events keep their clock.
 				while (!token.stop_requested() &&
