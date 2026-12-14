@@ -89,6 +89,10 @@ struct State {
 	PFN_vkAcquireNextImageKHR   acquire           = nullptr;
 	PFN_vkQueuePresentKHR       present           = nullptr;
 	PFN_vkDeviceWaitIdle        device_wait_idle  = nullptr; // crochet obligatoire de Streamline (vide ses files)
+	HWND                        hwnd              = nullptr; // fenetre de la surface (DLSS-G exige qu'elle ait le focus)
+	std::chrono::steady_clock::time_point last_focus_check {};
+	uint64_t                    focus_lost        = 0;       // battements ou la fenetre n'avait pas le focus
+	uint64_t                    focus_given       = 0;       // SetForegroundWindow faits (fenetre de notre processus)
 	PFN_vkCreateWin32SurfaceKHR create_surface    = nullptr;
 	PFN_vkDestroySurfaceKHR     destroy_surface   = nullptr;
 
@@ -512,6 +516,63 @@ void SendOptions(sl::DLSSGMode mode) {
 	s.options_dirty = false;
 }
 
+std::string WindowText(HWND w) {
+	if (w == nullptr) {
+		return "aucune";
+	}
+	char  title[128] {}, cls[96] {};
+	DWORD pid = 0;
+	GetWindowTextA(w, title, sizeof(title));
+	GetClassNameA(w, cls, sizeof(cls));
+	GetWindowThreadProcessId(w, &pid);
+	char out[384];
+	std::snprintf(out, sizeof(out), "%p classe \"%s\" titre \"%s\" pid %lu%s", static_cast<void*>(w), cls, title, pid,
+	              pid == GetCurrentProcessId() ? " (ce processus)" : "");
+	return out;
+}
+
+// DLSS-G se coupe tant que la fenetre de la chaine n'est pas au premier plan (sl.log, essai du 14/12 15:09 :
+// « dlfgPresent.cpp:2549 shouldInterpolate DLSS-G disabled: window not focused », au moment exact du passage en on,
+// jamais suivi d'une reprise). Verifie toutes les 2 s pendant la generation ; si la fenetre au premier plan appartient
+// a ce processus (fenetre du debloqueur, console...), redonne le premier plan a la fenetre du jeu
+// (KYTY_DLSSG_FOCUS=0 : seulement journaliser). Ne prend jamais le premier plan a une autre application.
+void CheckFocus() {
+	auto& s = S();
+	if (s.hwnd == nullptr) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - s.last_focus_check < std::chrono::seconds(2)) {
+		return;
+	}
+	s.last_focus_check = now;
+	HWND fg            = GetForegroundWindow();
+	if (fg == s.hwnd) {
+		return;
+	}
+	s.focus_lost++;
+	DWORD pid = 0;
+	if (fg != nullptr) {
+		GetWindowThreadProcessId(fg, &pid);
+	}
+	static const bool fix = !EnvIs("KYTY_DLSSG_FOCUS", "0");
+	const bool        own = pid == GetCurrentProcessId() || GetAncestor(fg, GA_ROOTOWNER) == s.hwnd;
+	bool              done = false;
+	if (fix && own) {
+		done = SetForegroundWindow(s.hwnd) != FALSE;
+		if (done) {
+			s.focus_given++;
+		}
+	}
+	static int logged = 0;
+	if (logged++ < 24) {
+		Say("fenetre du jeu %p sans le focus (DLSS-G se coupe) ; premier plan : %s%s", static_cast<void*>(s.hwnd),
+		    WindowText(fg).c_str(),
+		    own ? (fix ? (done ? " -> premier plan rendu au jeu" : " -> SetForegroundWindow refuse") : " (KYTY_DLSSG_FOCUS=0)")
+		        : " (autre application : rien fait)");
+	}
+}
+
 void PeriodicLog() {
 	auto&      s   = S();
 	const auto now = std::chrono::steady_clock::now();
@@ -522,7 +583,7 @@ void PeriodicLog() {
 	Say("battement 10 s : presentations par le mandataire SL %llu (erreurs %llu) ; slDLSSGSetOptions %llu appel(s) (dont "
 	    "on %llu, dernier mode %s) ; slDLSSGGetState : etat %s (0x%x), images presentees par image du jeu derniere %u, "
 	    "max %u, moyenne %.2f ; etiquettes acceptees %llu, refusees %llu ; images sans releve %llu, releve repris %llu ; "
-	    "autres erreurs SL %llu (derniere : %s)",
+	    "autres erreurs SL %llu (derniere : %s) ; focus perdu %llu controle(s), rendu %llu fois",
 	    static_cast<unsigned long long>(s.hb_presents), static_cast<unsigned long long>(s.hb_present_errors),
 	    static_cast<unsigned long long>(s.hb_options), static_cast<unsigned long long>(s.hb_options_on),
 	    s.last_mode_sent == sl::DLSSGMode::eOn ? "on" : "off", StatusText(s.last_status).c_str(), s.last_status,
@@ -530,7 +591,9 @@ void PeriodicLog() {
 	    s.hb_presents != 0 ? static_cast<double>(s.hb_frames_sum) / static_cast<double>(s.hb_presents) : 0.0,
 	    static_cast<unsigned long long>(s.hb_tags_ok), static_cast<unsigned long long>(s.hb_tags_bad),
 	    static_cast<unsigned long long>(s.hb_no_inputs), static_cast<unsigned long long>(s.hb_reused),
-	    static_cast<unsigned long long>(s.hb_sl_errors), s.last_error.empty() ? "aucune" : s.last_error.c_str());
+	    static_cast<unsigned long long>(s.hb_sl_errors), s.last_error.empty() ? "aucune" : s.last_error.c_str(),
+	    static_cast<unsigned long long>(s.focus_lost), static_cast<unsigned long long>(s.focus_given));
+	s.focus_lost = s.focus_given = 0;
 	Say("totaux : images generees %llu, presentees %llu | images du jeu %llu (generation %llu, coupee %llu), releves %llu, "
 	    "etiquettes refusees %llu, VRAM DLSS-G ~%llu Mo",
 	    static_cast<unsigned long long>(s.generated), static_cast<unsigned long long>(s.presented),
@@ -904,7 +967,11 @@ bool CreateSurface(VkInstance instance, void* hinstance, void* hwnd, VkSurfaceKH
 	info.hinstance   = static_cast<HINSTANCE>(hinstance);
 	info.hwnd        = static_cast<HWND>(hwnd);
 	const VkResult r = s.create_surface(instance, &info, nullptr, surface);
-	Say("surface par le mandataire Streamline -> %d", static_cast<int>(r));
+	if (r == VK_SUCCESS) {
+		s.hwnd = static_cast<HWND>(hwnd);
+	}
+	Say("surface par le mandataire Streamline -> %d ; fenetre %s ; premier plan %s", static_cast<int>(r),
+	    WindowText(static_cast<HWND>(hwnd)).c_str(), WindowText(GetForegroundWindow()).c_str());
 	return r == VK_SUCCESS;
 }
 
@@ -1121,7 +1188,20 @@ void PrepareFrame(VkCommandBuffer command) {
 			}
 		}
 	}
+	if (!have && s.extent.width != 0) {
+		// Sans entrees : la zone de l'image affichee quand meme (evite « Invalid backbuffer resource extent 0 x 0 »).
+		const sl::Extent back_extent {0, 0, s.extent.width, s.extent.height};
+		sl::ResourceTag  back(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &back_extent);
+		if (const sl::Result rb = s.sl_tag(*s.token, sl::ViewportHandle(0), &back, 1,
+		                                   reinterpret_cast<sl::CommandBuffer*>(command));
+		    rb != sl::Result::eOk) {
+			NoteSlError("slSetTagForFrame(image affichee)", rb);
+		}
+	}
 	SendOptions(on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff);
+	if (on) {
+		CheckFocus();
+	}
 	(on ? s.frames_on : s.frames_off)++;
 	s.was_on = on;
 }
