@@ -19,7 +19,8 @@ default**, and with the switch off the behaviour is the one of the base.
 |---|---|---|---|
 | `astrobot-pc` | the playable configuration (5 fixes below in one commit) | see below | compiled; tested in game on the Jetsku U59 base |
 | `astrobot-experiments` | archive of all experiments (125 commits) | many, all off by default | same as `astrobot-experiments-22-11` since 22 Nov 2026 (fast-forwarded; the 17 Nov state is commit `ce4d0b4b`) |
-| `astrobot-experiments-22-11` | `astrobot-experiments` + 26 commits (17-22 Nov 2026) | many, all off by default unless stated | the build played on the test machine since 22 Nov; see the last section |
+| `astrobot-experiments-22-11` | `astrobot-experiments` + 26 commits (17-22 Nov 2026) | many, all off by default unless stated | played on the test machine from 22 Nov to 14 Dec 2026 |
+| `astrobot-dlss-1412` | `astrobot-experiments-22-11` + 10 commits (30 Nov, 14 Dec 2026) | `KYTY_DLSS_SR`, `KYTY_DLSSG`, `KYTY_FLIP_CAP_HZ`, all off by default | the build played on the test machine since 14 Dec; see the last section |
 | `fix/esc-exits-fullscreen` | fix | none (always on) | compiled; tested in game on the Jetsku U59 base (as part of `astrobot-pc`) |
 | `feature/app0-overlay-subst` | feature | `KYTY_APP0_OVERLAY`, `KYTY_APP0_SUBST` | compiled; tested in game on the Jetsku U59 base (as part of `astrobot-pc`) |
 | `fix/windows-thread-names` | fix | none (Windows only) | compiled; tested in game on the Jetsku U59 base (as part of `astrobot-pc`) |
@@ -257,3 +258,26 @@ The diff `astrobot-experiments..astrobot-experiments-22-11` was searched for gam
 personal paths and e-mail addresses: none, apart from the SMAA licence notices (authors' addresses, kept as the
 licence requires) and Windows system paths (fonts, NVML). Guest (eboot) addresses in comments and console messages
 are locations in the game's code only.
+
+## Added on 14 Dec 2026: `astrobot-dlss-1412`
+
+- **Content**: `astrobot-experiments-22-11` + 10 commits from the working branch (French messages and comments, kept as
+  they are): FSR 3 frame generation fed with the game's real inputs (30 Nov, trial), DLSS frame generation through
+  NVIDIA Streamline in Vulkan (`window/dlssgFrameGen.*`, common input capture `window/frameGenInputs.*`), DLSS Super
+  Resolution through NGX on the game's TAA/upscale pass (`window/dlssSuperRes.*`), early CUDA initialisation (the
+  driver's CUDA context otherwise finds no room once the guest address space is reserved: `vkCreateDevice` -3), and a
+  strict flip cap (`KYTY_FLIP_CAP_HZ`, `videoOut.cpp`; `--vblank-frequency` is clamped to 30..360).
+- **Use**: since 14 Dec 2026 on the test machine (RTX 3060): `KYTY_DLSS_SR=dlaa`, `KYTY_DLSS_SR_PRESET=K`,
+  `KYTY_DLSSG=1`, `KYTY_FLIP_CAP_HZ=25`, SMAA and FSR 3 off, with a local game patch setting the engine to 25 fps (not
+  published, it holds game bytes). Median 25 fps of game frames at Pirate Island and Aerial Garden, 50 fps shown on a
+  100 Hz monitor. Details: `docs/STATUS.md` in AstroBot-PC.
+- **Third-party code**: NVIDIA Streamline 2.14.16 public headers, MIT licence, in `src/3rdparty_local/streamline`
+  with `LICENSE-Streamline.txt` (`sl_nvperf.h`, under a separate NVIDIA licence, is left out; it is not used).
+  **Not included**: NVIDIA's NGX SDK (NVIDIA licence; point CMake to your own copy with `-DKYTY_NGX_SDK=<path>`,
+  otherwise DLSS SR stays off), all NVIDIA DLLs (`sl.*.dll`, `nvngx_dlss.dll`), and MFG-Unlocker (third-party,
+  needed for frame generation on RTX 30; loaded from `<runtime>\mfg\MFGUnlocker.dll` only if you put it there,
+  `KYTY_DLSSG_UNLOCKER=0` to skip it). Ideas, not code, from the vodka project (GPL-3.0).
+- **Status**: compiled (Release, clang-cl, Windows) and played on the Jetsku U59 base. The commits were re-applied on
+  top of `astrobot-experiments-22-11`; the diff was searched for game bytes, NVIDIA SDK files, DLLs, personal paths and
+  e-mail addresses: none, apart from Streamline's own GUIDs and URLs. Comments name the game's TAA pass by its shader
+  hash and some guest addresses (locations only). One comment names a local probe tool folder of the working tree.
